@@ -2,7 +2,7 @@
   "id": "onezh94.app.sub",
   "name": "onezh94应用订阅",
   "author": "@onezh94",
-  "icon": "https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png",
+  "icon": "https://raw.githubusercontent.com/onezh94/QX/main/picture/touxiang.png",
   "repo": "https://github.com/onezh94/QX/blob/main/BoxJs/zh94.boxjs.json",
   "apps": [
     {
@@ -19,6 +19,7 @@
         }
       ],
       "author": "@onezh94",
+      "repo": "https://github.com/onezh94/QX/blob/main/scripts/hashiqi.js",
       "script": "https://raw.githubusercontent.com/onezh94/BoxJS/zh94.boxjs",
       "icons": ["https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"]
     }

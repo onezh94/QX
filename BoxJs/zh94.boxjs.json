@@ -3,7 +3,7 @@
   "name": "onezh94应用订阅",
   "author": "@onezh94",
   "icon": "https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png",
-  "repo": "https://github.com/onezh94/QX/BoxJs/zh94.boxjs.json",
+  "repo": "https://github.com/onezh94/QX/blob/main/BoxJs/zh94.boxjs.json",
   "apps": [
     {
       "id": "hashiqi",

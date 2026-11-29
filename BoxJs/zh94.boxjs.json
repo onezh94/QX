@@ -1,0 +1,26 @@
+{
+  "id": "onezh94.app.sub",
+  "name": "onezh94应用订阅",
+  "author": "@onezh94",
+  "icon": "https://www.haxiaohaios2.com/favicon.ico",
+  "repo": "https://github.com/onezh94/zh94.boxjs",
+  "apps": [
+    {
+      "id": "hashiqi",
+      "name": "哈士奇签到",
+      "keys": ["hashiqi_cookie"],
+      "settings": [
+        {
+          "id": "hashiqi_log",
+          "name": "调试日志",
+          "val": false,
+          "type": "boolean",
+          "desc": "开启后输出详细请求日志"
+        }
+      ],
+      "author": "@onezh94",
+      "script": "https://raw.githubusercontent.com/onezh94/BoxJS/zh94.boxjs/master/hashiqi.js",
+      "icons": ["https://www.haxiaohaios2.com/favicon.ico"]
+    }
+  ]
+}

@@ -23,5 +23,23 @@
       "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/hashiqi.js",
       "icons": ["https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"]
     }
+    {
+        "id": "xunwei",
+        "name": "迅维网签到",
+        "keys": ["xunwei_cookie"],
+        "settings": [
+          {
+            "id": "xunwei_log",
+            "name": "调试日志",
+            "val": false,
+            "type": "boolean",
+            "desc": "开启后输出详细请求日志"
+            }
+        ],
+    "author": "@onezh94",
+    "repo": "https://github.com/onezh94/QX/blob/main/scripts/xunwei.js",
+    "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei.js",
+    "icons": ["https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"]
+    }
   ]
 }

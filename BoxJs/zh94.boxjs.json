@@ -22,7 +22,7 @@
       "repo": "https://github.com/onezh94/QX/blob/main/scripts/hashiqi.js",
       "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/hashiqi.js",
       "icons": ["https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"]
-    }
+    },
     {
         "id": "xunwei",
         "name": "迅维网签到",

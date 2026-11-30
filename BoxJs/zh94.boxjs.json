@@ -21,7 +21,7 @@
       "author": "@onezh94",
       "repo": "https://github.com/onezh94/QX/blob/main/scripts/hashiqi.js",
       "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/hashiqi.js",
-      "icons": ["https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"]
+      "icons": ["https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/hashiqi.png",                  "https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"]
     },
     {
         "id": "xunwei",
@@ -39,7 +39,7 @@
     "author": "@onezh94",
     "repo": "https://github.com/onezh94/QX/blob/main/scripts/xunwei.js",
     "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei.js",
-    "icons": ["https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"]
+    "icons": ["https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/xunwei.png",                "https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"]
     }
   ]
 }

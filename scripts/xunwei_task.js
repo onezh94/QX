@@ -1,11 +1,12 @@
 /**
- * 👍 迅维网点赞任务（v5 最终版）
+ * 👍 迅维网点赞任务（v6 - QX日志逐条进度+统一结果通知+运行耗时）
  * BoxJs: xunwei_task
  * Keys: xunwei_cookie / xunwei_liked_tids / xunwei_task_lastdate / xunwei_task_id / xunwei_task_cancel_log / xunwei_themecolor
  * Settings: xunwei_task_log (string: false/true/verbose) / xunwei_task_cancel (boolean)
  * 兼容: Surge / Quantumult X / Loon
  *
- * 流程: 动态抓任务ID → 预领奖(3次) → 翻页拉帖子 → 逐个点赞(5-12s随机) → 满10个轮询领奖(8次×12s) → 可选取消赞(5-12s随机)
+ * 流程: 动态抓任务ID → 预领奖(3次) → 翻页拉帖子 → 逐个点赞(5-12s随机,每步写QX日志) → 满10个轮询领奖(8次×12s) → 可选取消赞(5-12s,静默)
+ * v6: 点赞进度用 $.log 输出到QX控制台(不弹通知)，外部只统一通知最终结果；结尾输出总耗时
  */
 const $ = init();
 
@@ -43,6 +44,13 @@ const vlog = (...a) => { if (verbose) $.log("[VERBOSE] " + a.map(x => typeof x =
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const today = () => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,'0') + "-" + String(d.getDate()).padStart(2,'0'); };
 const rand = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+
+// 格式化耗时
+function fmtTime(ms) {
+  if (ms < 1000) return ms + "ms";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + "秒";
+  return Math.floor(ms / 60000) + "分" + ((ms % 60000) / 1000).toFixed(0) + "秒";
+}
 
 // 动态更新 themecolor
 function updateThemeColor(text) {
@@ -192,7 +200,7 @@ async function cancelTodayLiked(tids) {
       if (j.success) { cancelLog.push(tid); cnt++; dlog("取消成功:", tid); }
       else dlog("取消失败:", tid, j.msg || "");
     } catch(e) { dlog("取消异常:", tid, e); }
-    await sleep(rand(5000, 12000)); // ★ 5-12秒随机
+    await sleep(rand(5000, 12000)); // ★ 5-12秒随机，静默
   }
   saveCancelLog(cancelLog);
   return cnt;
@@ -200,6 +208,8 @@ async function cancelTodayLiked(tids) {
 
 // ========== 主流程 ==========
 !(async () => {
+  const startTime = Date.now(); // ★ 计时起点
+
   if (!cookie) {
     $.log("❌ 未配置 Cookie");
     $.msg("👍 迅维点赞", "❌ 无Cookie", "请到 BoxJs 填写 xunwei_cookie");
@@ -234,10 +244,19 @@ async function cancelTodayLiked(tids) {
         if (liked.includes(tid)) continue;
         const r = await doLike(tid);
         if (r.ok) {
-          if (r.code === 101) alreadyCnt++;
-          else { successCnt++; todayLiked.push(tid); }
+          if (r.code === 101) {
+            alreadyCnt++;
+            $.log(`📍 点赞进度 (${successCnt + alreadyCnt}/${TARGET}) tid=${tid} → 已赞过`); // ★ 只写日志
+          } else {
+            successCnt++;
+            todayLiked.push(tid);
+            $.log(`📍 点赞进度 (${successCnt + alreadyCnt}/${TARGET}) tid=${tid} → ✅ 点赞成功`); // ★ 只写日志
+          }
           if (!liked.includes(tid)) liked.push(tid);
-        } else { failCnt++; }
+        } else {
+          failCnt++;
+          $.log(`📍 点赞进度 (${successCnt + alreadyCnt}/${TARGET}) tid=${tid} → ❌ 失败: ${r.msg || r.err || "未知"}`); // ★ 只写日志
+        }
         await sleep(rand(5000, 12000)); // ★ 5-12秒随机
       }
     }
@@ -245,6 +264,7 @@ async function cancelTodayLiked(tids) {
     saveLiked(liked);
     $.log(`📊 点赞完成: 成功${successCnt} 已赞${alreadyCnt} 失败${failCnt}`);
 
+    // 统一结果通知
     let claimOk = false;
     if (successCnt + alreadyCnt >= TARGET) {
       const c = await claimReward(taskId);
@@ -252,10 +272,14 @@ async function cancelTodayLiked(tids) {
         claimOk = true;
         const tip = c.already ? "今日已领取" : ("+" + (c.data && c.data.score ? c.data.score : "5") + "下载分");
         $.msg("👍 迅维点赞", "🎉 领奖成功", tip + " | 成功" + successCnt + " 已赞" + alreadyCnt);
-      } else { $.msg("👍 迅维点赞", "⚠️ 领奖未成功", "已赞" + (successCnt+alreadyCnt) + "个，请手动检查"); }
-    } else { $.msg("👍 迅维点赞", "⚠️ 未达目标", "有效" + (successCnt+alreadyCnt) + "/" + TARGET + "，明天继续"); }
+      } else {
+        $.msg("👍 迅维点赞", "⚠️ 领奖未成功", "已赞" + (successCnt+alreadyCnt) + "个，请手动检查");
+      }
+    } else {
+      $.msg("👍 迅维点赞", "⚠️ 未达目标", "有效" + (successCnt+alreadyCnt) + "/" + TARGET + "，明天继续");
+    }
 
-    // 取消 + 清理
+    // 取消 + 清理（静默，无通知）
     if (claimOk && cancelEnable && todayLiked.length > 0) {
       const cancelCnt = await cancelTodayLiked(todayLiked);
       $.log("↩️ 取消完成: " + cancelCnt + "/" + todayLiked.length);
@@ -264,7 +288,14 @@ async function cancelTodayLiked(tids) {
     }
 
     if (!force) $.setdata(KEY_LASTDATE, today());
-  } catch(e) { $.log("❌ 错误: " + (e.message || String(e))); }
+
+    // ★ 总耗时输出
+    const elapsed = Date.now() - startTime;
+    $.log("⏱️ 总运行时间: " + fmtTime(elapsed));
+
+  } catch(e) {
+    $.log("❌ 错误: " + (e.message || String(e)));
+  }
   $.done();
 })();
 

@@ -33,13 +33,13 @@
 			<key>metadata</key>
 			<dict>
 				<key>bundle-identifier</key>
-				<string>com.pixelcyber.dake.thor</string>
+				<string>com.adguard.ios.AdGuardVPN</string>
 				<key>bundle-version</key>
 				<string>1.0.0</string>
 				<key>kind</key>
 				<string>software</string>
 				<key>title</key>
-				<string>XXXX App download</string>
+				<string>XX App</string>
 			</dict>
 		</dict>
 	</array>

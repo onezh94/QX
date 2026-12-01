@@ -21,27 +21,66 @@
       "author": "@onezh94",
       "repo": "https://github.com/onezh94/QX/blob/main/scripts/hashiqi.js",
       "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/hashiqi.js",
-      "icons": ["https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/hashiqi.png",
-                 "https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"]
+      "icons": [
+        "https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/hashiqi.png",
+        "https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png"
+      ]
     },
     {
-        "id": "xunwei",
-        "name": "迅维网签到",
-        "keys": ["xunwei_cookie"],
-        "settings": [
-          {
-            "id": "xunwei_log",
-            "name": "调试日志",
-            "val": false,
-            "type": "boolean",
-            "desc": "开启后输出详细请求日志"
-            }
-        ],
-    "author": "@onezh94",
-    "repo": "https://github.com/onezh94/QX/blob/main/scripts/xunwei.js",
-    "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei.js",
-      "icons": ["https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/xunwei.png",
-                "https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"]
+      "id": "xunwei",
+      "name": "迅维网签到",
+      "keys": ["xunwei_cookie"],
+      "settings": [
+        {
+          "id": "xunwei_log",
+          "name": "调试日志",
+          "val": false,
+          "type": "boolean",
+          "desc": "开启后输出详细请求日志"
+        }
+      ],
+      "author": "@onezh94",
+      "repo": "https://github.com/onezh94/QX/blob/main/scripts/xunwei.js",
+      "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei.js",
+      "icons": [
+        "https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/xunwei.png",
+        "https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"
+      ]
+    },
+    {
+      "id": "xunwei_task",
+      "name": "迅维网点赞任务",
+      "keys": [
+        "xunwei_cookie",
+        "xunwei_liked_tids",
+        "xunwei_task_lastdate",
+        "xunwei_task_id",
+        "xunwei_task_cancel_log",
+        "xunwei_themecolor"
+      ],
+      "settings": [
+        {
+          "id": "xunwei_task_log",
+          "name": "调试日志",
+          "val": "false",
+          "type": "string",
+          "desc": "verbose=全量日志+强制补跑, true=调试, false=关闭"
+        },
+        {
+          "id": "xunwei_task_cancel",
+          "name": "领奖后自动取消点赞",
+          "val": true,
+          "type": "boolean",
+          "desc": "开启后领奖成功自动取消赞，方便次日重新攒"
+        }
+      ],
+      "author": "@onezh94",
+      "repo": "https://github.com/onezh94/QX/blob/main/scripts/xunwei_task.js",
+      "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei_task.js",
+      "icons": [
+        "https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/xunwei.png",
+        "https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"
+      ]
     }
   ]
 }

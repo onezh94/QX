@@ -8,14 +8,18 @@
     {
       "id": "hashiqi",
       "name": "哈士奇签到",
-      "keys": ["hashiqi_cookie"],
+      "keys": [
+        "hashiqi_cookie",
+        "hashiqi_user",
+        "hashiqi_pwd"
+      ],
       "settings": [
         {
           "id": "hashiqi_log",
           "name": "调试日志",
-          "val": false,
-          "type": "boolean",
-          "desc": "开启后输出详细请求日志"
+          "val": "false",
+          "type": "string",
+          "desc": "verbose=全量日志, true=调试, false=关闭"
         }
       ],
       "author": "@onezh94",
@@ -34,9 +38,9 @@
         {
           "id": "xunwei_log",
           "name": "调试日志",
-          "val": false,
-          "type": "boolean",
-          "desc": "开启后输出详细请求日志"
+          "val": "false",
+          "type": "string",
+          "desc": "verbose=全量日志, true=调试, false=关闭"
         }
       ],
       "author": "@onezh94",

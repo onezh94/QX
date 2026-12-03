@@ -60,7 +60,8 @@
         "xunwei_task_lastdate",
         "xunwei_task_id",
         "xunwei_task_cancel_log",
-        "xunwei_themecolor"
+        "xunwei_themecolor",
+        "xunwei_tid_pool"
       ],
       "settings": [
         {

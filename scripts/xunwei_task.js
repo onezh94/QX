@@ -1,9 +1,10 @@
 /**
- * 👍 迅维网点赞任务（v9.17 - 修复点赞数设0变成10的bug）
+ * 👍 迅维网点赞任务（v9.18 - 修复task_id不自动更新）
  * BoxJs: xunwei_task
  * Cookie: xunwei_cookie（只读不写）
  *
- * v9.17: 修复 TARGET=0 被 ||10 fallback 成10的bug，区分 noLikeMode 和 targetCount
+ * v9.18: 修复 task_id 不自动更新，每天任务过期后ID变化导致领奖失败
+ * v9.17: 修复 TARGET=0 被 ||10 fallback 成10的bug
  * v9.16: 日志分级，开关真正控制输出量
  * v9.15: 点赞/取消间隔改为3-5秒
  * v9.14: cancelLog 上限30，超出按数组顺序淘汰最老的
@@ -26,7 +27,6 @@ const logLevel = ($.getdata(KEY_LOG) || "false").toString();
 const debug = logLevel === "true" || logLevel === "verbose";
 const verbose = logLevel === "verbose";
 
-// ★ v9.17: 修复 0 || 10 的坑
 const rawMax = $.getdata(KEY_LIKE_MAX);
 const targetCount = rawMax !== null && rawMax !== "" && !isNaN(parseInt(rawMax)) ? parseInt(rawMax) : 10;
 const noLikeMode = targetCount === 0;
@@ -235,15 +235,27 @@ async function checkLogin() {
 }
 
 // ========== 业务逻辑 ==========
+// ★ v9.18: 修复 task_id 不自动更新
 async function syncTaskId(loginResponse) {
-  const cached = $.getdata(KEY_TASK_ID);
-  if (cached) { dlog("使用 task_id:" + cached); return cached; }
-  const r = loginResponse || await fetchWrap({
+  // 优先从 login 响应重新解析（每天任务ID会刷新）
+  if (loginResponse && loginResponse.data) {
+    const mid = extractMissionId(loginResponse.data);
+    if (mid) {
+      $.setdata(KEY_TASK_ID, String(mid));
+      dlog("task_id 已从响应更新:" + mid);
+      return String(mid);
+    }
+  }
+  // 响应解析失败，尝试重新请求
+  const r = await fetchWrap({
     url: API + "/mag/user/v1/user/task?needlogin=1&themecolor=" + THEME_COLOR, method: "GET"
   });
   saveCookie(cookie, r.resp.headers);
   const mid = extractMissionId(r.data);
   if (mid) { $.setdata(KEY_TASK_ID, String(mid)); return String(mid); }
+  // 都失败了，兜底用缓存
+  const cached = $.getdata(KEY_TASK_ID);
+  if (cached) { dlog("⚠️ 解析新task_id失败，兜底用缓存:" + cached); return cached; }
   return null;
 }
 
@@ -389,7 +401,7 @@ async function cancelAll() {
 
     if (noLikeMode) {
       info("🧪 点赞数量为0：跳过点赞和取消，直接测试领奖流程");
-      const taskId = $.getdata(KEY_TASK_ID);
+      const taskId = await syncTaskId(login.response);  // ★ 用 login 响应更新
       if (!taskId) {
         info("❌ 无任务ID，H5解析失败");
         setMsg("👍 迅维点赞", "❌ 无任务ID", "H5解析失败，请检查Cookie");
@@ -408,7 +420,7 @@ async function cancelAll() {
       return safeDone();
     }
 
-    const taskId = await syncTaskId(login.response);
+    const taskId = await syncTaskId(login.response);  // ★ 用 login 响应更新
     if (!taskId) {
       info("❌ 获取任务ID失败");
       setMsg("👍 迅维点赞", "❌ 获取任务ID失败", "未找到点赞任务，请看日志");

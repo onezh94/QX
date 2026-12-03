@@ -73,10 +73,10 @@
         },
         {
           "id": "xunwei_task_cancel",
-          "name": "领奖后自动取消点赞",
-          "val": true,
+          "name": "跳过点赞/取消（仅测领奖）",
+          "val": false,
           "type": "boolean",
-          "desc": "开启后领奖成功自动取消赞，方便次日重新攒"
+          "desc": "开启后跳过点赞和取消，只执行获取任务ID+领奖流程（测试用）"
         }
       ],
       "author": "@onezh94",

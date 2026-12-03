@@ -9,9 +9,7 @@
       "id": "hashiqi",
       "name": "哈士奇签到",
       "keys": [
-        "hashiqi_cookie",
-        "hashiqi_user",
-        "hashiqi_pwd"
+        "hashiqi_cookie"
       ],
       "settings": [
         {
@@ -60,8 +58,7 @@
         "xunwei_task_lastdate",
         "xunwei_task_id",
         "xunwei_task_cancel_log",
-        "xunwei_themecolor",
-        "xunwei_tid_pool"
+        "xunwei_themecolor"
       ],
       "settings": [
         {
@@ -72,11 +69,11 @@
           "desc": "verbose=全量日志+强制补跑, true=调试, false=关闭"
         },
         {
-          "id": "xunwei_task_cancel",
-          "name": "跳过点赞/取消（仅测领奖）",
-          "val": false,
-          "type": "boolean",
-          "desc": "开启后跳过点赞和取消，只执行获取任务ID+领奖流程（测试用）"
+          "id": "xunwei_like_max",
+          "name": "👍 点赞数量",
+          "val": "10",
+          "type": "number",
+          "desc": "每次运行点赞的最大数量，填0=只领奖不点赞（测试用）"
         }
       ],
       "author": "@onezh94",

@@ -1,31 +1,26 @@
 /**
- * 👍 迅维网点赞任务（v9.24 - 任务页无 applaud 条目即判定今日已领完）
+ * 👍 迅维网点赞任务（v9.27.2 - 取消阶段不再被全局超时掐断）
  * BoxJs: xunwei_task
  * Cookie: xunwei_cookie（只读不写）
  *
- * v9.24: 领奖后服务端会回收 user_mission_id，故改为"有条目=未领 / 无条目=已领完"
- *        - 不再用 xunwei_task_id 比对新旧（该值仅留作日志排查）
- *        - 修掉 v9.23 启动时 isNew=false 被误判"今日已领取"的 bug
- * v9.23: 用 BoxJs 里的 xunwei_task_id 判断 task_id 是否换新
- * v9.22: 领奖前强制刷新 task_id，失败即停，不拿缓存兜底
- * v9.21: 下载分没涨时区分 已领 / 过期 / 存疑
- * v9.20: 领奖前后对比下载分 extcredits1 并写入通知
- * v9.19: 领奖前重新抓 task_id（不再用缓存）；积分校验防误报
- * v9.18: 修复 task_id 不自动更新
- * v9.17: 修复 TARGET=0 被 ||10 fallback 成 10 的 bug
- * v9.16: 日志分级，开关真正控制输出量
- * v9.15: 点赞/取消间隔改为 3-5 秒
- * v9.14: cancelLog 上限 30
- * v9.13: 用 infoListByCatId 的 type_value 作新帖源
+ * v9.27.2: 修复取消跑到一半被全局看门狗强制结束
+ *          - GUARD_TIME 把取消阶段的时间算进去（下限 90 秒）
+ *          - cancelAll() 开头清除全局超时，由取消流程自己跑完
+ *          - 取消循环内改用 cancelGuard() 兜底，防止死循环
+ * v9.27.1: 修复 liked 积压：cancelAll 不再用 cancelLog 过滤待取消列表
+ * v9.27:   修复 tryLike 不累加 successCnt（补帖达标后仍继续点、日志恒为 0/1）
+ * v9.26:   坏帖从 xunwei_task_cancel_log（点赞源）中删除
+ * v9.25:   移除 mag-ss-key；区分"没拿到dayslist"与"真已领完"；倒序补齐；删 preClaim
+ * v9.24:   dayslist 无 applaud 条目即判定今日已领完
  */
 const $ = init();
 
 // ========== 配置读取 ==========
 const KEY_COOKIE     = "xunwei_cookie";
 const KEY_LIKED      = "xunwei_liked_tids";
-const KEY_LASTDATE   = "xunwei_task_lastdate";   // 存日期，不存 id
+const KEY_LASTDATE   = "xunwei_task_lastdate";
 const KEY_TASK_ID    = "xunwei_task_id";          // 仅日志/排查用，不参与判定
-const KEY_CANCEL_LOG = "xunwei_task_cancel_log";
+const KEY_CANCEL_LOG = "xunwei_task_cancel_log";  // 撤销后的点赞源（补帖池）
 const KEY_THEME      = "xunwei_themecolor";
 const KEY_LOG        = "xunwei_task_log";
 const KEY_LIKE_MAX   = "xunwei_like_max";
@@ -40,17 +35,19 @@ const targetCount = rawMax !== null && rawMax !== "" && !isNaN(parseInt(rawMax))
 const noLikeMode = targetCount === 0;
 
 // ========== 常量 ==========
-const MAG_SS_KEY = "blebDPrq8xw5R+8L4K0Uzsn3ypjDngQ4RoVcF94Vqfe15sRhT8w/KNZdTmEcQg4a7/ChQUBbeT43dQlARNCNC5ggEN7G3Zu7vj0XWAdDzbZZ9PwTapDN5sFpl9S7Y2Bz901uKFbo8qibwgBMOcZvc8x/wYUgIFAN2I2WVCPXwNs=";
 const MAG_VERSION = "iOS-6.1.5-6.1.5-42";
 const CAT_ID  = 76;
 const API     = "https://appapi.chinafix.com";
 const UA      = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MAGAPPX|6.1.5-6.1.5-42|iOS 17.3.1 iPhone 14 Pro|xunwei";
 
 const REQ_TIMEOUT = 15000;
-const GUARD_TIME  = Math.max(35000, targetCount * 20000 + 25000);
+
+// ★ v9.27.2: 看门狗按真实工作量算：点赞(target*20s) + 领奖(30s) + 取消(30s)，下限 90s
+const GUARD_TIME  = Math.max(90000, targetCount * 20000 + 60000);
+const DAYSLIST_RE = /dayslist\s*=\s*(\[[\s\S]*?\])\s*[;\n]/;
 
 let THEME_COLOR = $.getdata(KEY_THEME) || "38AEF5";
-let __freshTaskId = null;   // 任务页当下给出的 id；"" = 已无该任务（今日已领完）
+let __freshTaskId = null;   // "" = dayslist里真没applaud(已领完)；null = 没取到
 
 let finalMsg = null;
 function setMsg(title, sub, body) {
@@ -66,7 +63,7 @@ function safeDone() {
   if (__done) return;
   __done = true;
   __abort = true;
-  if (__guard) clearTimeout(__guard);
+  if (__guard) { clearTimeout(__guard); __guard = null; }
   if (finalMsg) $.msg(finalMsg.title, finalMsg.sub, finalMsg.body);
   $.done();
 }
@@ -76,6 +73,17 @@ function startGuard() {
     if (!finalMsg) setMsg("👍 迅维点赞", "⚠️ 运行超时", "请在日志查看详情");
     safeDone();
   }, GUARD_TIME);
+}
+
+// ★ v9.27.2: 取消阶段专用看门狗，按待取消数量给足时间
+function cancelGuard(cnt) {
+  const ms = Math.max(90000, cnt * 8000 + 30000);
+  __guard = setTimeout(() => {
+    log("⚠️ 取消阶段超时(" + ms + "ms)，剩余留到下次继续");
+    if (!finalMsg) setMsg("👍 迅维点赞", "⚠️ 取消未完成", "剩余 " + cnt + " 个，下次继续");
+    safeDone();
+  }, ms);
+  return ms;
 }
 
 // ========== 日志（分级） ==========
@@ -116,10 +124,9 @@ function updateThemeColor(text) {
 
 function parseJson(text) { try { return JSON.parse(text); } catch (e) { return null; } }
 
-// ★ 抓任务页里的点赞任务 id；领完奖后服务端会回收，返回 null
 function extractMissionId(html) {
   try {
-    const m = String(html).match(/dayslist\s*=\s*(\[[\s\S]*?\])\s*[;\n]/);
+    const m = String(html).match(DAYSLIST_RE);
     if (m) {
       const list = JSON.parse(m[1].replace(/，/g, ","));
       const pend = list.find(x => x && x.action === "applaud" && x.is_complete != 1 && x.complete != 1);
@@ -134,7 +141,6 @@ function extractMissionId(html) {
     }
     const m2 = String(html).match(/"action"\s*:\s*"applaud"[^}]*"user_mission_id"\s*:\s*(\d+)/);
     if (m2) return parseInt(m2[1]);
-    dlog("未匹配到 dayslist(action=applaud)");
     return null;
   } catch (e) {
     dlog("解析 dayslist 失败:" + e.message);
@@ -161,6 +167,10 @@ function saveCookie(oldCk, respHeaders) {
   return oldCk;
 }
 
+function isDeadTid(msg) {
+  return /不存在|已删除|正在被审核|正在审核|审核中/.test(String(msg || ""));
+}
+
 // ========== 请求封装 ==========
 function fetchWrap(opt) {
   return new Promise((resolve) => {
@@ -172,7 +182,6 @@ function fetchWrap(opt) {
       "X-Requested-With": "XMLHttpRequest",
       "Accept": "application/json, text/javascript, */*; q=0.01",
       "mag-version": MAG_VERSION,
-      "mag-ss-key": MAG_SS_KEY,
       "Cookie": cookie,
       "User-Agent": UA
     }, opt.headers || {});
@@ -224,9 +233,8 @@ async function checkLogin() {
     return { ok: false };
   }
 
-  if (r.data.includes("<!DOCTYPE html>") || r.data.includes("dayslist") || r.data.includes("customerlist")) {
-    return { ok: true };
-  }
+  const hasPage = /<!DOCTYPE html>/i.test(r.data) || r.data.includes("dayslist") || r.data.includes("customerlist");
+  if (hasPage) return { ok: true };
 
   const j = r.json;
   if (j && j.success === false && (j.code === 1001 || /登录/.test(String(j.msg || "")))) {
@@ -241,9 +249,6 @@ async function checkLogin() {
 
 // ========== 业务逻辑 ==========
 
-// ★ v9.24: 返回 task_id 字符串 | null
-//   null 且 __freshTaskId === ""  → 任务页已无该任务 = 今日奖励已领
-//   null 且 __freshTaskId === null → 网络/解析真失败
 async function refreshTaskId() {
   for (let i = 0; i < 3; i++) {
     const r = await fetchWrap({
@@ -253,25 +258,30 @@ async function refreshTaskId() {
     });
     saveCookie(cookie, r.resp.headers);
 
-    if (r.timeout || r.error || !r.data) { dlog("抓task_id #" + (i + 1) + ": 失败"); continue; }
+    if (r.timeout || r.error || !r.data) { dlog("抓task_id #" + (i + 1) + ": 网络失败"); await sleep(1500); continue; }
+
+    if (!DAYSLIST_RE.test(r.data) && !/"action"\s*:\s*"applaud"/.test(r.data)) {
+      dlog("抓task_id #" + (i + 1) + ": 页面无dayslist，重试（不判已领完）");
+      await sleep(1500);
+      continue;
+    }
 
     const mid = extractMissionId(r.data);
     if (!mid) {
       __freshTaskId = "";
-      dlog("任务页无 applaud 条目（今日奖励已领，ID已被回收）");
+      dlog("dayslist 无 applaud 条目（今日奖励已领，ID已被回收）");
       return null;
     }
 
     __freshTaskId = String(mid);
     const old = $.getdata(KEY_TASK_ID);
     if (!old || old !== String(mid)) log("🔄 task_id: " + (old || "无") + " → " + mid);
-    $.setdata(KEY_TASK_ID, String(mid));   // 仅日志/排查用
+    $.setdata(KEY_TASK_ID, String(mid));
     return String(mid);
   }
-  return null;
+  return null;   // __freshTaskId 仍为 null = 真失败，不是"已领完"
 }
 
-// ★ 读下载分 extcredits1（点赞任务奖励币种）
 async function readDownloadScore() {
   const r = await fetchWrap({
     url: API + "/mag/user/v1/User/getUserInfo",
@@ -284,13 +294,6 @@ async function readDownloadScore() {
   const d = parseInt(e.extcredits1);
   dlog("下载分(extcredits1):" + d);
   return isNaN(d) ? null : d;
-}
-
-async function preClaim(taskId) {
-  const r = await fetchWrap({ url: API + "/mag/user/v1/GradeScore/getScoreTaskReward?id=" + taskId, method: "GET" });
-  saveCookie(cookie, r.resp.headers);
-  dlog("预领奖:" + (r.json ? (r.json.msg || r.json.code) : (r.timeout ? "超时" : "非JSON")));
-  return r.json || null;
 }
 
 async function fetchNewTids() {
@@ -333,10 +336,13 @@ async function doLike(tid) {
   });
   saveCookie(cookie, r.resp.headers);
   if (r.timeout || r.error) return { ok: false, netFail: true, msg: "超时" };
-  if (!r.json) return { ok: r.data.includes("成功") || r.data.includes("已赞") || r.data.includes("已评价"), msg: r.data.slice(0, 80) };
+  if (!r.json) {
+    const msg = r.data.slice(0, 80);
+    return { ok: /成功|已赞|已评价/.test(msg), dead: isDeadTid(msg), msg };
+  }
   const msg = String(r.json.msg || "");
   const ok = r.json.success === true || msg.includes("已赞") || msg.includes("已评价");
-  return { ok, code: r.json.code, msg };
+  return { ok, dead: isDeadTid(msg), code: r.json.code, msg };
 }
 
 async function doCancel(tid) {
@@ -347,11 +353,14 @@ async function doCancel(tid) {
   });
   saveCookie(cookie, r.resp.headers);
   if (r.timeout || r.error) return { ok: false, netFail: true, msg: "超时" };
-  if (!r.json) return { ok: r.data.includes("成功") || r.data.includes("取消"), msg: r.data.slice(0, 80) };
-  return { ok: r.json.success === true, msg: r.json.msg || "" };
+  if (!r.json) {
+    const msg = r.data.slice(0, 80);
+    return { ok: /成功|取消/.test(msg), dead: isDeadTid(msg), msg };
+  }
+  const msg = String(r.json.msg || "");
+  return { ok: r.json.success === true, dead: isDeadTid(msg), msg };
 }
 
-// 下载分没涨时兜底分类（v9.24 正常走不到，留作保险）
 function classifyNoGain(usedFresh, msg) {
   const m = String(msg || "");
   if (!usedFresh) return "stale";
@@ -360,7 +369,6 @@ function classifyNoGain(usedFresh, msg) {
   return "unknown";
 }
 
-// ★ 领奖 + 下载分校验
 async function claimReward(taskId, freshId) {
   const dBefore = await readDownloadScore();
   log("领奖前下载分:" + dBefore + " | task_id=" + taskId);
@@ -410,7 +418,6 @@ function scoreText(c) {
   return "下载分 " + c.sb + "→" + c.sa + (d > 0 ? " (+" + d + ")" : d === 0 ? " (±0)" : " (" + d + ")");
 }
 
-// ★ 统一通知文案
 function notifyOf(c, taskId) {
   const sc = scoreText(c);
   if (!c) return { sub: "下载分:未读取", body: "id=" + taskId };
@@ -422,23 +429,65 @@ function notifyOf(c, taskId) {
   return { sub: (c.ok ? "🎉 " : "⚠️ ") + sc, body: (c.msg || "未发放") + " | id=" + taskId };
 }
 
+// ★ 点赞。成功计数由 counter() 内部自增；坏帖 → 若 cancelLog 里有相同 tid 则删除
+async function tryLike(tid, liked, cancelLog, counter, target, tag) {
+  const r = await doLike(tid);
+
+  if (!r.ok && !r.netFail && r.dead) {
+    const li = liked.indexOf(tid);
+    if (li > -1) liked.splice(li, 1);
+    const ci = cancelLog.indexOf(tid);
+    if (ci > -1) {
+      cancelLog.splice(ci, 1);
+      info((tag || "📍") + " tid=" + tid + " → 🗑️ 坏帖已从 cancel_log 删除 (" + (r.msg || "不存在") + ")");
+    } else {
+      info((tag || "📍") + " tid=" + tid + " → 🗑️ 坏帖跳过 (" + (r.msg || "不存在") + ")");
+    }
+    return { ok: false, dead: true, netFail: false };
+  }
+
+  if (r.ok) {
+    const n = counter();
+    const ci = cancelLog.indexOf(tid);
+    if (ci > -1) cancelLog.splice(ci, 1);
+    if (!liked.includes(tid)) liked.push(tid);
+    info((tag || "📍") + " (" + n + "/" + target + ") tid=" + tid + " → ✅ " + (r.msg || "成功"));
+    return { ok: true, dead: false, netFail: false };
+  }
+
+  if (r.netFail) return { ok: false, dead: false, netFail: true };
+
+  info((tag || "📍") + " tid=" + tid + " → ❌ " + (r.msg || "失败"));
+  return { ok: false, dead: false, netFail: false };
+}
+
+// ★ v9.27.2: liked 里全部取消；进入时解除全局看门狗，改用取消专用计时
 async function cancelAll() {
+  if (__guard) { clearTimeout(__guard); __guard = null; }   // ★ 不让全局超时掐断取消
+
   const liked = loadLiked();
   if (!liked.length) { dlog("liked为空，跳过取消"); return; }
   const cancelLog = loadCancelLog();
-  const pending = liked.filter(tid => !cancelLog.includes(tid));
+  const pending = liked.slice();          // liked 本身就是待取消清单，全部取消
   if (!pending.length) { log("ℹ️ 没有可取消的"); return; }
+
+  const budget = cancelGuard(pending.length);   // ★ 按待取消数量给足时间
+  log("↩️ 开始取消 " + pending.length + " 个，时间预算 " + fmtTime(budget));
 
   let success = 0, failed = 0, netFailCnt = 0;
   for (const tid of pending) {
     if (__abort) break;
     const r = await doCancel(tid);
     if (r.netFail) { failed++; netFailCnt++; if (netFailCnt >= 3) { info("❌ 取消连续网络失败，中止"); break; } continue; }
-    if (r.ok) { const idx = liked.indexOf(tid); if (idx > -1) liked.splice(idx, 1); cancelLog.push(tid); success++; info("↩️ 取消成功: tid=" + tid); }
-    else { failed++; info("↩️ 取消失败: tid=" + tid + " → " + r.msg); }
+    if (r.ok) {
+      const idx = liked.indexOf(tid); if (idx > -1) liked.splice(idx, 1);
+      if (!cancelLog.includes(tid)) cancelLog.push(tid);
+      success++; info("↩️ 取消成功: tid=" + tid);
+    } else { failed++; info("↩️ 取消失败: tid=" + tid + " → " + r.msg); }
+    saveLiked(liked); saveCancelLog(cancelLog);   // ★ 每取消一个就落盘，中途断了也不丢进度
     await sleep(rand(3000, 5000));
   }
-  saveLiked(liked); saveCancelLog(cancelLog);
+  if (__guard) { clearTimeout(__guard); __guard = null; }
   info("📊 取消完成: 成功" + success + " 失败" + failed + " | liked剩余:" + liked.length + " cancelLog:" + cancelLog.length);
 }
 
@@ -462,7 +511,9 @@ async function cancelAll() {
     return safeDone();
   }
 
-  dlog("启动 | CK长度:" + cookie.length + " | 日志:" + logLevel + " | 不点赞模式:" + noLikeMode + " | 目标:" + targetCount + " | 超时:" + GUARD_TIME + "ms | 存量task_id:" + ($.getdata(KEY_TASK_ID) || "无"));
+  dlog("启动 | CK字段数:" + cookie.split(";").filter(s => s.includes("=")).length +
+       " | 日志:" + logLevel + " | 不点赞模式:" + noLikeMode + " | 目标:" + targetCount +
+       " | 超时:" + GUARD_TIME + "ms | 存量task_id:" + ($.getdata(KEY_TASK_ID) || "无"));
 
   try {
     const login = await checkLogin();
@@ -474,10 +525,10 @@ async function cancelAll() {
       const taskId = await refreshTaskId();
 
       if (!taskId && __freshTaskId === "") {
-        info("ℹ️ 今日已领完（任务页已无可领点赞任务，奖励已领取）");
+        info("ℹ️ 今日已领完（dayslist 已无 applaud 条目，奖励已领取）");
         setMsg("👍 迅维点赞", "ℹ️ 今日已领完", "奖励已领取，任务ID已回收");
       } else if (!taskId) {
-        info("⚠️ 刷新task_id失败，已跳过领奖（未使用缓存）");
+        info("⚠️ 刷新task_id失败（未取到任务页），已跳过领奖");
         setMsg("👍 迅维点赞", "⚠️ 跳过领奖", "task_id刷新失败，可稍后重跑");
       } else {
         const c = await claimReward(taskId, __freshTaskId);
@@ -493,68 +544,50 @@ async function cancelAll() {
     const firstId = await refreshTaskId();
     if (firstId) {
       log("🔖 启动task_id:" + firstId + "（任务页仍可领，点赞后再刷一次）");
-      await preClaim(firstId);
     } else if (__freshTaskId === "") {
-      info("ℹ️ 任务页已无可领点赞任务（今日奖励可能已领取），仍继续尝试点赞");
+      info("ℹ️ 启动探测：dayslist 已无可领任务，仍继续点赞");
     } else {
-      info("❌ 获取任务ID失败");
-      setMsg("👍 迅维点赞", "❌ 获取任务ID失败", "未找到点赞任务，请看日志");
-      return safeDone();
+      info("⚠️ 启动探测未取到任务页，仍继续点赞（领奖前会再刷一次）");
     }
 
     const liked = loadLiked();
     const cancelLog = loadCancelLog();
-    let successCnt = 0, failCnt = 0, netFailCnt = 0;
+    const st = { n: 0 };
+    const counter = () => ++st.n;
+    let failCnt = 0, netFailCnt = 0;
 
     const newTids = await fetchNewTids();
     const pendingLike = newTids.filter(tid => !liked.includes(tid) && !cancelLog.includes(tid));
     log("🆕 首页新帖可用: " + pendingLike.length + " 个");
 
     for (const tid of pendingLike) {
-      if (__abort || successCnt >= targetCount) break;
-      const r = await doLike(tid);
+      if (__abort || st.n >= targetCount) break;
+      const r = await tryLike(tid, liked, cancelLog, counter, targetCount, "📍");
       if (r.netFail) { failCnt++; netFailCnt++; if (netFailCnt >= 3) { info("❌ 连续网络失败，中止"); break; } continue; }
-      if (r.ok) {
-        successCnt++;
-        if (!liked.includes(tid)) liked.push(tid);
-        info("📍 (" + successCnt + "/" + targetCount + ") tid=" + tid + " → ✅ " + (r.msg || "成功"));
-      } else {
-        failCnt++;
-        info("📍 (" + successCnt + "/" + targetCount + ") tid=" + tid + " → ❌ " + (r.msg || "失败"));
-      }
+      if (!r.ok) failCnt++;
       await sleep(rand(3000, 5000));
     }
 
-    if (!__abort && successCnt < targetCount) {
-      const backup = cancelLog.filter(tid => !liked.includes(tid));
-      log("🧩 首页新帖不足，从 cancelLog 补齐，可用旧帖 " + backup.length + " 个");
+    if (!__abort && st.n < targetCount) {
+      const backup = [...cancelLog].reverse().filter(tid => !liked.includes(tid));
+      log("🧩 首页新帖不足，从 cancel_log 倒序补齐，可用旧帖 " + backup.length + " 个");
       for (const tid of backup) {
-        if (__abort || successCnt >= targetCount) break;
-        const r = await doLike(tid);
+        if (__abort || st.n >= targetCount) break;
+        const r = await tryLike(tid, liked, cancelLog, counter, targetCount, "📍补");
         if (r.netFail) { failCnt++; netFailCnt++; if (netFailCnt >= 3) { info("❌ 连续网络失败，中止"); break; } continue; }
-        if (r.ok) {
-          successCnt++;
-          const ci = cancelLog.indexOf(tid);
-          if (ci > -1) cancelLog.splice(ci, 1);
-          if (!liked.includes(tid)) liked.push(tid);
-          info("📍补 (" + successCnt + "/" + targetCount + ") tid=" + tid + " → ✅ " + (r.msg || "成功"));
-        } else {
-          failCnt++;
-          info("📍补 (" + successCnt + "/" + targetCount + ") tid=" + tid + " → ❌ " + (r.msg || "失败"));
-        }
+        if (!r.ok) failCnt++;
         await sleep(rand(3000, 5000));
       }
     }
 
     saveLiked(liked); saveCancelLog(cancelLog);
-    info("📊 点赞完成: 成功" + successCnt + "/" + targetCount + " 失败" + failCnt + " | liked:" + liked.length + " cancelLog:" + cancelLog.length);
+    info("📊 点赞完成: 成功" + st.n + "/" + targetCount + " 失败" + failCnt + " | liked:" + liked.length + " cancelLog:" + cancelLog.length);
 
-    // ★ 领奖前再刷一次：有 id 就领，没 id 就是今天已领完
-    if (successCnt >= targetCount && !__abort) {
+    if (st.n >= targetCount && !__abort) {
       const taskId = await refreshTaskId();
 
       if (!taskId && __freshTaskId === "") {
-        info("ℹ️ 今日已领完（任务页已无可领点赞任务，奖励已领取）");
+        info("ℹ️ 今日已领完（dayslist 已无 applaud 条目，奖励已领取）");
         setMsg("👍 迅维点赞", "ℹ️ 今日已领完", "奖励已领取，任务ID已回收");
       } else if (!taskId) {
         info("⚠️ 领奖前刷新task_id失败，跳过领奖（未使用缓存，避免误领旧任务）");
@@ -562,12 +595,12 @@ async function cancelAll() {
       } else {
         const c = await claimReward(taskId, __freshTaskId);
         const n = notifyOf(c, taskId);
-        info(n.sub + " | " + n.body + " | 有效点赞" + successCnt + "/" + targetCount);
-        setMsg("👍 迅维点赞", n.sub, n.body + " | 赞" + successCnt + "/" + targetCount);
+        info(n.sub + " | " + n.body + " | 有效点赞" + st.n + "/" + targetCount);
+        setMsg("👍 迅维点赞", n.sub, n.body + " | 赞" + st.n + "/" + targetCount);
       }
     } else if (!__abort) {
-      info("⚠️ 未达目标: 有效" + successCnt + "/" + targetCount + "，失败" + failCnt + "，跳过领奖");
-      setMsg("👍 迅维点赞", "⚠️ 未达目标", "有效" + successCnt + "/" + targetCount + "，失败" + failCnt);
+      info("⚠️ 未达目标: 有效" + st.n + "/" + targetCount + "，失败" + failCnt + "，跳过领奖");
+      setMsg("👍 迅维点赞", "⚠️ 未达目标", "有效" + st.n + "/" + targetCount + "，失败" + failCnt);
     }
 
     if (!__abort && liked.length > 0) await cancelAll();
@@ -581,7 +614,6 @@ async function cancelAll() {
   safeDone();
 })();
 
-// ========== 兼容层 ==========
 function init() {
   const isSurge = () => typeof $httpClient !== "undefined";
   const isQuanX = () => typeof $task !== "undefined";

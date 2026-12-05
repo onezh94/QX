@@ -9,9 +9,25 @@
       "id": "hashiqi",
       "name": "哈士奇签到",
       "keys": [
+        "hashiqi_user",
+        "hashiqi_pwd",
         "hashiqi_cookie"
       ],
       "settings": [
+        {
+          "id": "hashiqi_user",
+          "name": "账号",
+          "val": "",
+          "type": "string",
+          "desc": "哈士奇站点账号（必填）"
+        },
+        {
+          "id": "hashiqi_pwd",
+          "name": "密码",
+          "val": "",
+          "type": "string",
+          "desc": "哈士奇站点密码（必填，明文保存注意隐私）"
+        },
         {
           "id": "hashiqi_log",
           "name": "调试日志",
@@ -31,7 +47,9 @@
     {
       "id": "xunwei",
       "name": "迅维网签到",
-      "keys": ["xunwei_cookie"],
+      "keys": [
+        "xunwei_cookie"
+      ],
       "settings": [
         {
           "id": "xunwei_log",

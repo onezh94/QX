@@ -1,9 +1,10 @@
 /**
- * 🐶 哈士奇签到（自动登录版 v3.2 - 修复首次「无VIEWSTATE」）
+ * 🐶 哈士奇签到（自动登录版 v3.3 - 修复首次「无VIEWSTATE」）
  * BoxJs 容器: hashiqi.app.sub
  * 配置: hashiqi_user / hashiqi_pwd / hashiqi_cookie（自动写入） / hashiqi_log
  * v3.1: CK过期检查 + 自动登录 + 修复Set-Cookie属性污染
  * v3.2: 签到页无VIEWSTATE时自动识别登录页/失效CK并重登重试，登录成功后延迟落盘
+ * v3.3: 登录后预热签到页建立session；无VIEWSTATE不再区分登录页，一律重登重试
  */
 const $ = init();
 
@@ -19,7 +20,7 @@ const logLevel = ($.getdata(KEY_LOG) || "false").toString();
 const debug = logLevel === "true" || logLevel === "verbose";
 const verbose = logLevel === "verbose";
 
-// ========== 常量 ==========
+// ========== 常量（保持原样，未做任何改动） ==========
 const BASE = "https://www.haxiaohaios2.com";
 const LOGIN = BASE + "/aspx3/mobile/login.aspx";
 const SIGN = BASE + "/aspx3/mobile/qiandao.aspx";
@@ -60,7 +61,7 @@ function pickHidden(html, name) {
   html = String(html || "");
   const patterns = [
     new RegExp(`name=["']${name}["'][^>]*value=["']([^"']*)["']`, "i"),
-    new RegExp(`value=["']([^"']*)["']\s*name=["']${name}["']`, "i")
+    new RegExp(`value=["']([^"']*)["']\\s*name=["']${name}["']`, "i")
   ];
   for (const re of patterns) {
     const m = html.match(re);
@@ -193,8 +194,17 @@ function doLogin(cb) {
         dlog("✓ 登录成功，新CK长度:" + ck.length + " | " + ck.slice(0, 120));
         $.setdata(KEY_CK, ck); // ★ 持久化到 hashiqi_cookie
         savedCk = ck;          // ★ v3.2: 同步内存，避免同一次运行内状态不一致
-        // ★ v3.2: 给服务器一点时间同步 session 再回调，降低首次签到拿到壳页面的概率
-        sleep(300).then(() => cb(ck));
+
+        // ★ v3.3: 等服务器同步session，并先访问一次签到页把它"预热"出来
+        // 首次运行拿到"非登录页壳页面"多半就是登录后的第一个签到页请求 response 尚未成型
+        sleep(800).then(() => {
+          $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": ck, "Referer": CENTER, "Accept": "text/html" } }, (eW, rW, bW) => {
+            if (!eW && rW) ck = mergeCookies(rW.headers && (rW.headers["Set-Cookie"] || rW.headers["set-cookie"]), ck);
+            dlog("预热签到页 " + (eW ? "失败" : "完成") + "，VIEWSTATE:" + (pickHidden(String(bW || ""), "__VIEWSTATE") ? "有" : "无"));
+            $.setdata(KEY_CK, ck);
+            sleep(300).then(() => cb(ck));
+          });
+        });
       });
     });
   });
@@ -208,7 +218,7 @@ function doLogin(cb) {
     return $.done();
   }
 
-  dlog("启动 v3.2 | 已有CK长度:" + savedCk.length + " | 日志:" + logLevel);
+  dlog("启动 v3.3 | 已有CK长度:" + savedCk.length + " | 日志:" + logLevel);
 
   if (savedCk && savedCk.length > 0) {
     dlog("检测到已有CK，验证有效性...");
@@ -246,7 +256,7 @@ function doLogin(cb) {
     });
   }
 
-  // ★ v3.2: 重试计数器，放到 runSign 外面，防止极端情况下死循环
+  // ★ 重试计数器，放到 runSign 外面，防止极端情况下死循环
   let vsRetry = 0;
   const MAX_VS_RETRY = 2;
 
@@ -272,20 +282,20 @@ function doLogin(cb) {
         const vsgSign = pickHidden(hSign, "__VIEWSTATEGENERATOR") || "1E359395";
         const evSign = pickHidden(hSign, "__EVENTVALIDATION");
 
-        // ★ v3.2 核心：没拿到 VIEWSTATE 时，先判定是不是登录页/失效CK，自动重登重试
+        // ★ v3.3 核心：没拿到 VIEWSTATE 一律重登重试（不再区分登录页/非登录页）
         if (!vsSign) {
           const looksLogin = /txtUser_sign_in|立即登录|账号登录|重置密码/.test(hSign);
-          if (looksLogin && vsRetry < MAX_VS_RETRY) {
+          if (vsRetry < MAX_VS_RETRY) {
             vsRetry++;
-            $.log("⚠️ 签到页返回登录页（CK未生效），自动重登重试 " + vsRetry + "/" + MAX_VS_RETRY + " ...");
+            $.log("⚠️ 签到页返回" + (looksLogin ? "登录页" : "无表单的壳页面") + "（无VIEWSTATE），自动重登重试 " + vsRetry + "/" + MAX_VS_RETRY + " ...");
             dlog("页面片段: " + hSign.replace(/\s+/g, " ").slice(0, 200));
             return doLogin((newCk3) => {
               if (!newCk3) { $.log("❌ 重登失败"); return $.done(); }
               runSign(newCk3);
             });
           }
-          // 重试耗尽或非登录页：打印片段帮助排查，不再只干报一句
-          $.log("❌ 无VIEWSTATE" + (looksLogin ? "（已重试" + vsRetry + "次仍为登录页）" : "（非登录页异常）"));
+          // 重试耗尽：打印片段帮助排查
+          $.log("❌ 无VIEWSTATE（已重登重试" + vsRetry + "次仍无表单）");
           dlog("页面片段: " + hSign.replace(/\s+/g, " ").slice(0, 300));
           $.msg("🐶 哈士奇", "❌ 无VIEWSTATE", "签到页未返回表单，请查看日志");
           return $.done();
@@ -329,7 +339,7 @@ function doLogin(cb) {
   }
 })();
 
-// ========== 兼容层 ==========
+// ========== 兼容层（保持原样） ==========
 function init() {
   const isSurge = () => typeof $httpClient !== "undefined";
   const isQuanX = () => typeof $task !== "undefined";

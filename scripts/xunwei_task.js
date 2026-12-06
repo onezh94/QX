@@ -1,15 +1,18 @@
 /**
- * 👍 迅维网点赞任务（v9.27.2 - 取消阶段不再被全局超时掐断）
+ * 👍 迅维网点赞任务（v9.27.4 - 间隔 4~6 秒 + 单请求 10 秒超时不中断）
  * BoxJs: xunwei_task
  * Cookie: xunwei_cookie（只读不写）
  *
- * v9.27.2: 修复取消跑到一半被全局看门狗强制结束
- *          - GUARD_TIME 把取消阶段的时间算进去（下限 90 秒）
- *          - cancelAll() 开头清除全局超时，由取消流程自己跑完
- *          - 取消循环内改用 cancelGuard() 兜底，防止死循环
- * v9.27.1: 修复 liked 积压：cancelAll 不再用 cancelLog 过滤待取消列表
- * v9.27:   修复 tryLike 不累加 successCnt（补帖达标后仍继续点、日志恒为 0/1）
- * v9.26:   坏帖从 xunwei_task_cancel_log（点赞源）中删除
+ * v9.27.4: 点赞/取消间隔统一 4~6 秒随机（10 条约 50~60 秒）
+ *          - 单个点赞/取消超时 10 秒（PER_ACTION_TIMEOUT），超时只记失败继续下一个
+ *          - 超时/网络失败自动重试 1 次，仍失败就跳过该帖
+ *          - 网络失败不再"连续 3 次中止整批"，改为逐帖跳过
+ *          - 领奖/任务页/首页列表等仍用 REQ_TIMEOUT(15s)
+ * v9.27.3: 后台冻结免疫 + 活跃耗时统计 + xunwei_interval 可配
+ * v9.27.2: 取消阶段不再被全局超时掐断（取消专用看门狗 + 逐个落盘）
+ * v9.27.1: 取消阶段不再被 cancelLog 过滤
+ * v9.27:   tryLike 内部自增计数，达标即停
+ * v9.26:   坏帖从 cancel_log 中删除
  * v9.25:   移除 mag-ss-key；区分"没拿到dayslist"与"真已领完"；倒序补齐；删 preClaim
  * v9.24:   dayslist 无 applaud 条目即判定今日已领完
  */
@@ -40,10 +43,17 @@ const CAT_ID  = 76;
 const API     = "https://appapi.chinafix.com";
 const UA      = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MAGAPPX|6.1.5-6.1.5-42|iOS 17.3.1 iPhone 14 Pro|xunwei";
 
-const REQ_TIMEOUT = 15000;
+const REQ_TIMEOUT  = 15000;   // 任务页/领奖/首页列表等
+// ★ v9.27.4: 单个点赞/取消超时 10 秒，超时只跳过该帖，不中断整批
+const PER_ACTION_TIMEOUT = 10000;
+// ★ v9.27.4: 点赞/取消间隔 4~6 秒随机
+const GAP_MIN = 4000;
+const GAP_MAX = 6000;
+const ACTION_RETRY = 1;       // 超时/网络失败重试 1 次
 
-// ★ v9.27.2: 看门狗按真实工作量算：点赞(target*20s) + 领奖(30s) + 取消(30s)，下限 90s
-const GUARD_TIME  = Math.max(90000, targetCount * 20000 + 60000);
+// 看门狗按真实工作量算：每个动作按 6s 间隔 + 10s 超时预留
+const PER_ACTION_BUDGET = GAP_MAX + PER_ACTION_TIMEOUT;   // 16s
+const GUARD_TIME  = Math.max(90000, targetCount * PER_ACTION_BUDGET + 30000);
 const DAYSLIST_RE = /dayslist\s*=\s*(\[[\s\S]*?\])\s*[;\n]/;
 
 let THEME_COLOR = $.getdata(KEY_THEME) || "38AEF5";
@@ -59,25 +69,44 @@ let __done = false;
 let __abort = false;
 let __guard = null;
 
+// 活跃耗时统计
+let __activeMs = 0;
+let __segStart = 0;
+
+function markActiveStart() { if (!__segStart) __segStart = Date.now(); }
+function markActiveEnd() {
+  if (__segStart) { __activeMs += Date.now() - __segStart; __segStart = 0; }
+}
+function activeMs() { return __activeMs + (__segStart ? Date.now() - __segStart : 0); }
+
 function safeDone() {
   if (__done) return;
   __done = true;
   __abort = true;
-  if (__guard) { clearTimeout(__guard); __guard = null; }
+  markActiveEnd();
+  if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
   if (finalMsg) $.msg(finalMsg.title, finalMsg.sub, finalMsg.body);
   $.done();
 }
-function startGuard() {
-  __guard = setTimeout(() => {
-    log("⚠️ 全局超时兜底(" + GUARD_TIME + "ms)，强制结束");
-    if (!finalMsg) setMsg("👍 迅维点赞", "⚠️ 运行超时", "请在日志查看详情");
-    safeDone();
-  }, GUARD_TIME);
-}
 
-// ★ v9.27.2: 取消阶段专用看门狗，按待取消数量给足时间
+// 墙钟跳变监测：后台被冻结恢复后立即收尾
+function startGuard() {
+  markActiveStart();
+  __guard = setInterval(() => {
+    const wall = Date.now() - __startWall;
+    if (wall > GUARD_TIME * 3) {
+      log("⚠️ 检测到后台冻结/墙钟跳变(" + fmtTime(wall) + ")，立即收尾");
+      if (!finalMsg) setMsg("👍 迅维点赞", "⚠️ 后台被中断", "活跃" + fmtTime(activeMs()) + "，可稍后重跑");
+      safeDone();
+    }
+  }, 5000);
+}
+const __startWall = Date.now();
+
+// 取消阶段专用看门狗，按待取消数量给足时间
 function cancelGuard(cnt) {
-  const ms = Math.max(90000, cnt * 8000 + 30000);
+  const ms = Math.max(90000, cnt * PER_ACTION_BUDGET + 30000);
+  if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
   __guard = setTimeout(() => {
     log("⚠️ 取消阶段超时(" + ms + "ms)，剩余留到下次继续");
     if (!finalMsg) setMsg("👍 迅维点赞", "⚠️ 取消未完成", "剩余 " + cnt + " 个，下次继续");
@@ -96,15 +125,24 @@ function vlog(msg) { if (verbose) $.log("❚ [VERBOSE] " + msg); }
 function sleep(ms) {
   return new Promise(r => {
     if (__abort) return r();
-    const t = setTimeout(() => { clearInterval(iv); r(); }, ms);
+    markActiveEnd();
+    const t0 = Date.now();
+    const t = setTimeout(() => {
+      const real = Date.now() - t0;
+      __activeMs += Math.min(real, ms);
+      markActiveStart();
+      r();
+    }, ms);
     const iv = setInterval(() => {
-      if (__abort) { clearTimeout(t); clearInterval(iv); r(); }
+      if (__abort) { clearTimeout(t); clearInterval(iv); markActiveStart(); r(); }
     }, 200);
   });
 }
+
 const pad2 = n => String(n).padStart(2, "0");
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
-const rand = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+// ★ v9.27.4: 4~6 秒随机间隔
+const randGap = () => Math.floor(Math.random() * (GAP_MAX - GAP_MIN + 1)) + GAP_MIN;
 
 function fmtTime(ms) {
   if (ms < 1000) return ms + "ms";
@@ -174,6 +212,7 @@ function isDeadTid(msg) {
 // ========== 请求封装 ==========
 function fetchWrap(opt) {
   return new Promise((resolve) => {
+    const timeout = opt.timeout || REQ_TIMEOUT;   // ★ v9.27.4: 支持单请求自定义超时
     const headers = Object.assign({
       "Host": "appapi.chinafix.com",
       "Origin": API,
@@ -186,16 +225,16 @@ function fetchWrap(opt) {
       "User-Agent": UA
     }, opt.headers || {});
 
-    dlog("→ " + opt.method + " " + opt.url);
+    dlog("→ " + opt.method + " " + opt.url + (opt.tag ? " [" + opt.tag + "]" : ""));
     if (verbose && opt.body) vlog("→ Body:" + String(opt.body).slice(0, 200));
 
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      dlog("⚠️ 请求超时(" + REQ_TIMEOUT + "ms):" + opt.url);
+      dlog("⚠️ 请求超时(" + timeout + "ms):" + opt.url);
       resolve({ timeout: true, resp: { headers: {} }, data: "", json: null });
-    }, REQ_TIMEOUT);
+    }, timeout);
 
     const done = (err, resp, data) => {
       if (settled) return;
@@ -279,7 +318,7 @@ async function refreshTaskId() {
     $.setdata(KEY_TASK_ID, String(mid));
     return String(mid);
   }
-  return null;   // __freshTaskId 仍为 null = 真失败，不是"已领完"
+  return null;
 }
 
 async function readDownloadScore() {
@@ -328,14 +367,17 @@ async function fetchNewTids() {
   return uniq;
 }
 
-async function doLike(tid) {
+// ★ v9.27.4: 单次点赞（10 秒超时）
+async function doLikeOnce(tid) {
   const r = await fetchWrap({
     url: API + "/mag/circle/v1/Forum/contentAddApplaud",
     method: "POST", body: "content_id=" + encodeURIComponent(tid),
+    timeout: PER_ACTION_TIMEOUT,                 // ★ 10 秒
+    tag: "点赞 " + tid,
     referer: API + "/mag/circle/v1/forum/threadViewPage?tid=" + encodeURIComponent(tid) + "&circle_id=&mag_hide_progress=1&themecolor=" + THEME_COLOR
   });
   saveCookie(cookie, r.resp.headers);
-  if (r.timeout || r.error) return { ok: false, netFail: true, msg: "超时" };
+  if (r.timeout || r.error) return { ok: false, netFail: true, msg: r.timeout ? "超时" : String(r.error) };
   if (!r.json) {
     const msg = r.data.slice(0, 80);
     return { ok: /成功|已赞|已评价/.test(msg), dead: isDeadTid(msg), msg };
@@ -345,20 +387,45 @@ async function doLike(tid) {
   return { ok, dead: isDeadTid(msg), code: r.json.code, msg };
 }
 
-async function doCancel(tid) {
+// ★ v9.27.4: 单次取消（10 秒超时）
+async function doCancelOnce(tid) {
   const r = await fetchWrap({
     url: API + "/mag/circle/v1/Forum/contentCancelApplaud",
     method: "POST", body: "content_id=" + encodeURIComponent(tid),
+    timeout: PER_ACTION_TIMEOUT,                 // ★ 10 秒
+    tag: "取消 " + tid,
     referer: API + "/mag/circle/v1/forum/threadViewPage?tid=" + encodeURIComponent(tid) + "&circle_id=&mag_hide_progress=1&themecolor=" + THEME_COLOR
   });
   saveCookie(cookie, r.resp.headers);
-  if (r.timeout || r.error) return { ok: false, netFail: true, msg: "超时" };
+  if (r.timeout || r.error) return { ok: false, netFail: true, msg: r.timeout ? "超时" : String(r.error) };
   if (!r.json) {
     const msg = r.data.slice(0, 80);
     return { ok: /成功|取消/.test(msg), dead: isDeadTid(msg), msg };
   }
   const msg = String(r.json.msg || "");
   return { ok: r.json.success === true, dead: isDeadTid(msg), msg };
+}
+
+// ★ v9.27.4: 带重试的点赞
+async function doLike(tid) {
+  for (let i = 0; i <= ACTION_RETRY; i++) {
+    const r = await doLikeOnce(tid);
+    if (r.ok) return r;                      // 成功
+    if (!r.netFail) return r;                // 明确失败（坏帖/业务失败）不重试
+    if (i < ACTION_RETRY) { dlog("点赞重试 " + tid + " 第" + (i + 1) + "次"); await sleep(1500); }
+  }
+  return { ok: false, netFail: true, msg: "超时/失败" };
+}
+
+// ★ v9.27.4: 带重试的取消
+async function doCancel(tid) {
+  for (let i = 0; i <= ACTION_RETRY; i++) {
+    const r = await doCancelOnce(tid);
+    if (r.ok) return r;
+    if (!r.netFail) return r;
+    if (i < ACTION_RETRY) { dlog("取消重试 " + tid + " 第" + (i + 1) + "次"); await sleep(1500); }
+  }
+  return { ok: false, netFail: true, msg: "超时/失败" };
 }
 
 function classifyNoGain(usedFresh, msg) {
@@ -429,7 +496,7 @@ function notifyOf(c, taskId) {
   return { sub: (c.ok ? "🎉 " : "⚠️ ") + sc, body: (c.msg || "未发放") + " | id=" + taskId };
 }
 
-// ★ 点赞。成功计数由 counter() 内部自增；坏帖 → 若 cancelLog 里有相同 tid 则删除
+// 点赞。成功计数由 counter() 内部自增；坏帖 → 若 cancelLog 里有相同 tid 则删除
 async function tryLike(tid, liked, cancelLog, counter, target, tag) {
   const r = await doLike(tid);
 
@@ -455,39 +522,45 @@ async function tryLike(tid, liked, cancelLog, counter, target, tag) {
     return { ok: true, dead: false, netFail: false };
   }
 
-  if (r.netFail) return { ok: false, dead: false, netFail: true };
+  if (r.netFail) {
+    info((tag || "📍") + " tid=" + tid + " → ⏭️ 跳过(" + (r.msg || "超时") + ")");   // ★ v9.27.4
+    return { ok: false, dead: false, netFail: true };
+  }
 
   info((tag || "📍") + " tid=" + tid + " → ❌ " + (r.msg || "失败"));
   return { ok: false, dead: false, netFail: false };
 }
 
-// ★ v9.27.2: liked 里全部取消；进入时解除全局看门狗，改用取消专用计时
+// 取消：liked 里全部取消；进入时解除全局看门狗，改用取消专用计时
 async function cancelAll() {
-  if (__guard) { clearTimeout(__guard); __guard = null; }   // ★ 不让全局超时掐断取消
+  if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
 
   const liked = loadLiked();
   if (!liked.length) { dlog("liked为空，跳过取消"); return; }
   const cancelLog = loadCancelLog();
-  const pending = liked.slice();          // liked 本身就是待取消清单，全部取消
+  const pending = liked.slice();
   if (!pending.length) { log("ℹ️ 没有可取消的"); return; }
 
-  const budget = cancelGuard(pending.length);   // ★ 按待取消数量给足时间
-  log("↩️ 开始取消 " + pending.length + " 个，时间预算 " + fmtTime(budget));
+  const budget = cancelGuard(pending.length);
+  log("↩️ 开始取消 " + pending.length + " 个，间隔 " + (GAP_MIN/1000) + "~" + (GAP_MAX/1000) + "s，预算 " + fmtTime(budget));
 
-  let success = 0, failed = 0, netFailCnt = 0;
+  let success = 0, failed = 0;
   for (const tid of pending) {
     if (__abort) break;
     const r = await doCancel(tid);
-    if (r.netFail) { failed++; netFailCnt++; if (netFailCnt >= 3) { info("❌ 取消连续网络失败，中止"); break; } continue; }
     if (r.ok) {
       const idx = liked.indexOf(tid); if (idx > -1) liked.splice(idx, 1);
       if (!cancelLog.includes(tid)) cancelLog.push(tid);
       success++; info("↩️ 取消成功: tid=" + tid);
-    } else { failed++; info("↩️ 取消失败: tid=" + tid + " → " + r.msg); }
-    saveLiked(liked); saveCancelLog(cancelLog);   // ★ 每取消一个就落盘，中途断了也不丢进度
-    await sleep(rand(3000, 5000));
+    } else if (r.netFail) {
+      failed++; info("↩️ 跳过: tid=" + tid + " (" + (r.msg || "超时") + ")");   // ★ 超时不中断
+    } else {
+      failed++; info("↩️ 取消失败: tid=" + tid + " → " + r.msg);
+    }
+    saveLiked(liked); saveCancelLog(cancelLog);
+    await sleep(randGap());   // ★ 4~6 秒
   }
-  if (__guard) { clearTimeout(__guard); __guard = null; }
+  if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
   info("📊 取消完成: 成功" + success + " 失败" + failed + " | liked剩余:" + liked.length + " cancelLog:" + cancelLog.length);
 }
 
@@ -513,7 +586,8 @@ async function cancelAll() {
 
   dlog("启动 | CK字段数:" + cookie.split(";").filter(s => s.includes("=")).length +
        " | 日志:" + logLevel + " | 不点赞模式:" + noLikeMode + " | 目标:" + targetCount +
-       " | 超时:" + GUARD_TIME + "ms | 存量task_id:" + ($.getdata(KEY_TASK_ID) || "无"));
+       " | 间隔:" + GAP_MIN + "~" + GAP_MAX + "ms | 动作超时:" + PER_ACTION_TIMEOUT +
+       "ms | 看门狗:" + GUARD_TIME + "ms | 存量task_id:" + ($.getdata(KEY_TASK_ID) || "无"));
 
   try {
     const login = await checkLogin();
@@ -536,7 +610,7 @@ async function cancelAll() {
         info(n.sub + " | " + n.body);
         setMsg("👍 迅维点赞", n.sub, n.body);
       }
-      info("⏱️ 总运行时间: " + fmtTime(Date.now() - startTime));
+      info("⏱️ 活跃" + fmtTime(activeMs()) + " | 墙钟" + fmtTime(Date.now() - startTime));
       return safeDone();
     }
 
@@ -554,7 +628,7 @@ async function cancelAll() {
     const cancelLog = loadCancelLog();
     const st = { n: 0 };
     const counter = () => ++st.n;
-    let failCnt = 0, netFailCnt = 0;
+    let failCnt = 0;
 
     const newTids = await fetchNewTids();
     const pendingLike = newTids.filter(tid => !liked.includes(tid) && !cancelLog.includes(tid));
@@ -563,9 +637,8 @@ async function cancelAll() {
     for (const tid of pendingLike) {
       if (__abort || st.n >= targetCount) break;
       const r = await tryLike(tid, liked, cancelLog, counter, targetCount, "📍");
-      if (r.netFail) { failCnt++; netFailCnt++; if (netFailCnt >= 3) { info("❌ 连续网络失败，中止"); break; } continue; }
       if (!r.ok) failCnt++;
-      await sleep(rand(3000, 5000));
+      await sleep(randGap());   // ★ 4~6 秒
     }
 
     if (!__abort && st.n < targetCount) {
@@ -574,9 +647,8 @@ async function cancelAll() {
       for (const tid of backup) {
         if (__abort || st.n >= targetCount) break;
         const r = await tryLike(tid, liked, cancelLog, counter, targetCount, "📍补");
-        if (r.netFail) { failCnt++; netFailCnt++; if (netFailCnt >= 3) { info("❌ 连续网络失败，中止"); break; } continue; }
         if (!r.ok) failCnt++;
-        await sleep(rand(3000, 5000));
+        await sleep(randGap());   // ★ 4~6 秒
       }
     }
 
@@ -605,7 +677,7 @@ async function cancelAll() {
 
     if (!__abort && liked.length > 0) await cancelAll();
     if (!force) $.setdata(KEY_LASTDATE, today());
-    info("⏱️ 总运行时间: " + fmtTime(Date.now() - startTime));
+    info("⏱️ 活跃" + fmtTime(activeMs()) + " | 墙钟" + fmtTime(Date.now() - startTime));
 
   } catch (e) {
     info("❌ 错误: " + (e && e.message ? e.message : String(e)));

@@ -1,14 +1,14 @@
 /**
- * 👍 迅维网点赞任务（v9.27.4 - 间隔 4~6 秒 + 单请求 10 秒超时不中断）
+ * 👍 迅维网点赞任务（v9.27.5 - QX 原生超时 + 去掉达标后的空等）
  * BoxJs: xunwei_task
  * Cookie: xunwei_cookie（只读不写）
  *
- * v9.27.4: 点赞/取消间隔统一 4~6 秒随机（10 条约 50~60 秒）
- *          - 单个点赞/取消超时 10 秒（PER_ACTION_TIMEOUT），超时只记失败继续下一个
- *          - 超时/网络失败自动重试 1 次，仍失败就跳过该帖
- *          - 网络失败不再"连续 3 次中止整批"，改为逐帖跳过
- *          - 领奖/任务页/首页列表等仍用 REQ_TIMEOUT(15s)
- * v9.27.3: 后台冻结免疫 + 活跃耗时统计 + xunwei_interval 可配
+ * v9.27.5: ① fetchWrap 把 timeout 透传给 $task.fetch，QX/Surge 底层真断连
+ *          （原来只靠 setTimeout，QX 下计时器到了请求还在跑，后台一冻就挂十几分钟）
+ *          ② 间隔改为"下一个之前才等"，达标/最后一个不再空等 4~6 秒，每次省约 10 秒
+ *          - 主流程、计数、坏帖处理、取消、领奖判定全部与 v9.27.4 一致
+ * v9.27.4: 间隔 4~6 秒 + 单请求 10 秒超时不中断 + 重试 1 次
+ * v9.27.3: 后台冻结免疫 + 活跃耗时统计
  * v9.27.2: 取消阶段不再被全局超时掐断（取消专用看门狗 + 逐个落盘）
  * v9.27.1: 取消阶段不再被 cancelLog 过滤
  * v9.27:   tryLike 内部自增计数，达标即停
@@ -44,9 +44,9 @@ const API     = "https://appapi.chinafix.com";
 const UA      = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MAGAPPX|6.1.5-6.1.5-42|iOS 17.3.1 iPhone 14 Pro|xunwei";
 
 const REQ_TIMEOUT  = 15000;   // 任务页/领奖/首页列表等
-// ★ v9.27.4: 单个点赞/取消超时 10 秒，超时只跳过该帖，不中断整批
+// 单个点赞/取消超时 10 秒，超时只跳过该帖，不中断整批
 const PER_ACTION_TIMEOUT = 10000;
-// ★ v9.27.4: 点赞/取消间隔 4~6 秒随机
+// 点赞/取消间隔 4~6 秒随机
 const GAP_MIN = 4000;
 const GAP_MAX = 6000;
 const ACTION_RETRY = 1;       // 超时/网络失败重试 1 次
@@ -141,7 +141,7 @@ function sleep(ms) {
 
 const pad2 = n => String(n).padStart(2, "0");
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
-// ★ v9.27.4: 4~6 秒随机间隔
+// 4~6 秒随机间隔
 const randGap = () => Math.floor(Math.random() * (GAP_MAX - GAP_MIN + 1)) + GAP_MIN;
 
 function fmtTime(ms) {
@@ -212,7 +212,7 @@ function isDeadTid(msg) {
 // ========== 请求封装 ==========
 function fetchWrap(opt) {
   return new Promise((resolve) => {
-    const timeout = opt.timeout || REQ_TIMEOUT;   // ★ v9.27.4: 支持单请求自定义超时
+    const timeout = opt.timeout || REQ_TIMEOUT;   // 点赞/取消 10s，其余 15s
     const headers = Object.assign({
       "Host": "appapi.chinafix.com",
       "Origin": API,
@@ -225,24 +225,31 @@ function fetchWrap(opt) {
       "User-Agent": UA
     }, opt.headers || {});
 
-    dlog("→ " + opt.method + " " + opt.url + (opt.tag ? " [" + opt.tag + "]" : ""));
+    dlog("→ " + opt.method + " " + opt.url + (opt.tag ? " [" + opt.tag + "]" : "") + " timeout=" + timeout + "ms");
     if (verbose && opt.body) vlog("→ Body:" + String(opt.body).slice(0, 200));
 
     let settled = false;
+    // 兜底计时器（Surge 下主用；QX 下另有原生 timeout，这里只防回调丢失）
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       dlog("⚠️ 请求超时(" + timeout + "ms):" + opt.url);
       resolve({ timeout: true, resp: { headers: {} }, data: "", json: null });
-    }, timeout);
+    }, timeout + 1000);   // 比原生晚 1s，让 QX 自己的超时先触发
 
     const done = (err, resp, data) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) {
+        const to = r => (r && (r.status === undefined || r.status === 0) && /timed?\s*out|timeout/i.test(String(err && (err.message || err)) || ""));
         dlog("← 请求失败:" + err);
-        resolve({ timeout: false, error: err, resp: { headers: {} }, data: "", json: null });
+        resolve({
+          timeout: to(err),
+          error: to(err) ? null : err,
+          resp: { headers: (resp && resp.headers) || {} },
+          data: "", json: null
+        });
         return;
       }
       const text = (data || "").toString();
@@ -252,8 +259,9 @@ function fetchWrap(opt) {
       resolve({ timeout: false, resp, data: text, json: parseJson(text) });
     };
 
-    if (opt.method.toLowerCase() === "post") $.post({ url: opt.url, headers, body: opt.body }, done);
-    else $.get({ url: opt.url, headers, body: opt.body }, done);
+    // ★ v9.27.5: 把 timeout 透传给底层，$task.fetch / $httpClient 自己断连
+    if (opt.method.toLowerCase() === "post") $.post({ url: opt.url, headers, body: opt.body, timeout }, done);
+    else $.get({ url: opt.url, headers, body: opt.body, timeout }, done);
   });
 }
 
@@ -367,12 +375,12 @@ async function fetchNewTids() {
   return uniq;
 }
 
-// ★ v9.27.4: 单次点赞（10 秒超时）
+// 单次点赞（10 秒超时）
 async function doLikeOnce(tid) {
   const r = await fetchWrap({
     url: API + "/mag/circle/v1/Forum/contentAddApplaud",
     method: "POST", body: "content_id=" + encodeURIComponent(tid),
-    timeout: PER_ACTION_TIMEOUT,                 // ★ 10 秒
+    timeout: PER_ACTION_TIMEOUT,                 // 10 秒
     tag: "点赞 " + tid,
     referer: API + "/mag/circle/v1/forum/threadViewPage?tid=" + encodeURIComponent(tid) + "&circle_id=&mag_hide_progress=1&themecolor=" + THEME_COLOR
   });
@@ -387,12 +395,12 @@ async function doLikeOnce(tid) {
   return { ok, dead: isDeadTid(msg), code: r.json.code, msg };
 }
 
-// ★ v9.27.4: 单次取消（10 秒超时）
+// 单次取消（10 秒超时）
 async function doCancelOnce(tid) {
   const r = await fetchWrap({
     url: API + "/mag/circle/v1/Forum/contentCancelApplaud",
     method: "POST", body: "content_id=" + encodeURIComponent(tid),
-    timeout: PER_ACTION_TIMEOUT,                 // ★ 10 秒
+    timeout: PER_ACTION_TIMEOUT,                 // 10 秒
     tag: "取消 " + tid,
     referer: API + "/mag/circle/v1/forum/threadViewPage?tid=" + encodeURIComponent(tid) + "&circle_id=&mag_hide_progress=1&themecolor=" + THEME_COLOR
   });
@@ -406,7 +414,7 @@ async function doCancelOnce(tid) {
   return { ok: r.json.success === true, dead: isDeadTid(msg), msg };
 }
 
-// ★ v9.27.4: 带重试的点赞
+// 带重试的点赞
 async function doLike(tid) {
   for (let i = 0; i <= ACTION_RETRY; i++) {
     const r = await doLikeOnce(tid);
@@ -417,7 +425,7 @@ async function doLike(tid) {
   return { ok: false, netFail: true, msg: "超时/失败" };
 }
 
-// ★ v9.27.4: 带重试的取消
+// 带重试的取消
 async function doCancel(tid) {
   for (let i = 0; i <= ACTION_RETRY; i++) {
     const r = await doCancelOnce(tid);
@@ -523,7 +531,7 @@ async function tryLike(tid, liked, cancelLog, counter, target, tag) {
   }
 
   if (r.netFail) {
-    info((tag || "📍") + " tid=" + tid + " → ⏭️ 跳过(" + (r.msg || "超时") + ")");   // ★ v9.27.4
+    info((tag || "📍") + " tid=" + tid + " → ⏭️ 跳过(" + (r.msg || "超时") + ")");
     return { ok: false, dead: false, netFail: true };
   }
 
@@ -545,20 +553,22 @@ async function cancelAll() {
   log("↩️ 开始取消 " + pending.length + " 个，间隔 " + (GAP_MIN/1000) + "~" + (GAP_MAX/1000) + "s，预算 " + fmtTime(budget));
 
   let success = 0, failed = 0;
-  for (const tid of pending) {
+  for (let i = 0; i < pending.length; i++) {
     if (__abort) break;
+    // ★ v9.27.5: 只在"还有下一个"时才等，最后一个不再空等
+    if (i > 0) await sleep(randGap());
+    const tid = pending[i];
     const r = await doCancel(tid);
     if (r.ok) {
       const idx = liked.indexOf(tid); if (idx > -1) liked.splice(idx, 1);
       if (!cancelLog.includes(tid)) cancelLog.push(tid);
       success++; info("↩️ 取消成功: tid=" + tid);
     } else if (r.netFail) {
-      failed++; info("↩️ 跳过: tid=" + tid + " (" + (r.msg || "超时") + ")");   // ★ 超时不中断
+      failed++; info("↩️ 跳过: tid=" + tid + " (" + (r.msg || "超时") + ")");
     } else {
       failed++; info("↩️ 取消失败: tid=" + tid + " → " + r.msg);
     }
     saveLiked(liked); saveCancelLog(cancelLog);
-    await sleep(randGap());   // ★ 4~6 秒
   }
   if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
   info("📊 取消完成: 成功" + success + " 失败" + failed + " | liked剩余:" + liked.length + " cancelLog:" + cancelLog.length);
@@ -634,21 +644,23 @@ async function cancelAll() {
     const pendingLike = newTids.filter(tid => !liked.includes(tid) && !cancelLog.includes(tid));
     log("🆕 首页新帖可用: " + pendingLike.length + " 个");
 
-    for (const tid of pendingLike) {
+    // 阶段1：首页新帖 —— 间隔挪到"下一个之前"，达标即不再空等
+    for (let i = 0; i < pendingLike.length; i++) {
       if (__abort || st.n >= targetCount) break;
-      const r = await tryLike(tid, liked, cancelLog, counter, targetCount, "📍");
+      if (i > 0) await sleep(randGap());
+      const r = await tryLike(pendingLike[i], liked, cancelLog, counter, targetCount, "📍");
       if (!r.ok) failCnt++;
-      await sleep(randGap());   // ★ 4~6 秒
     }
 
+    // 阶段2：从 cancel_log 倒序补齐（只在没达标时跑）
     if (!__abort && st.n < targetCount) {
       const backup = [...cancelLog].reverse().filter(tid => !liked.includes(tid));
       log("🧩 首页新帖不足，从 cancel_log 倒序补齐，可用旧帖 " + backup.length + " 个");
-      for (const tid of backup) {
+      for (let i = 0; i < backup.length; i++) {
         if (__abort || st.n >= targetCount) break;
-        const r = await tryLike(tid, liked, cancelLog, counter, targetCount, "📍补");
+        if (i > 0) await sleep(randGap());
+        const r = await tryLike(backup[i], liked, cancelLog, counter, targetCount, "📍补");
         if (!r.ok) failCnt++;
-        await sleep(randGap());   // ★ 4~6 秒
       }
     }
 
@@ -695,8 +707,13 @@ function init() {
     setdata: (k, v) => isSurge() ? $persistentStore.write(v, k) : $prefs.setValueForKey(v, k),
     msg: (t, s, b) => isSurge() ? $notification.post(t, s, b) : $notify(t, s, b),
     log: m => console.log(m),
-    get: (o, cb) => isSurge() ? $httpClient.get(o, cb) : $task.fetch(Object.assign({ method: "GET" }, o)).then(r => cb(null, r, r.body), cb),
-    post: (o, cb) => isSurge() ? $httpClient.post(o, cb) : $task.fetch(Object.assign({ method: "POST" }, o)).then(r => cb(null, r, r.body), cb),
+    // ★ v9.27.5: timeout 透传给底层，QX 用 $task.fetch 的原生超时真断连
+    get: (o, cb) => isSurge()
+      ? $httpClient.get(o, cb)
+      : $task.fetch(Object.assign({ method: "GET" }, o)).then(r => cb(null, r, r.body), cb),
+    post: (o, cb) => isSurge()
+      ? $httpClient.post(o, cb)
+      : $task.fetch(Object.assign({ method: "POST" }, o)).then(r => cb(null, r, r.body), cb),
     done: v => $done(v)
   };
 }

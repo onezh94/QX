@@ -11,7 +11,8 @@
       "keys": [
         "hashiqi_user",
         "hashiqi_pwd",
-        "hashiqi_cookie"
+        "hashiqi_cookie",
+        "hashiqi_viewstate"
       ],
       "settings": [
         {
@@ -47,9 +48,7 @@
     {
       "id": "xunwei",
       "name": "迅维网签到",
-      "keys": [
-        "xunwei_cookie"
-      ],
+      "keys": ["xunwei_cookie"],
       "settings": [
         {
           "id": "xunwei_log",

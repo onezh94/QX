@@ -180,8 +180,8 @@ async function postSign(ck){
   if(r&&r.st&&r.st.signed){ vs.ts=Date.now(); $.setdata(KV,JSON.stringify(vs)); return {ok:1,days:r.st.days}; }
   return r&&r.st?"fail":"again";
 }
-const sayOk=n=>{ $.log("✅ 签到成功（本周第"+n+"天）"); $.msg("🐶 哈士奇","签到","本周第 "+n+" 天，+"+(50+(n-1)*5)+" 狗粮"); };
-const saySigned=st=>{ $.log("ℹ️ 今日已签（本周第"+st.days+"天，+"+st.jifen+"狗粮）"); $.msg("🐶 哈士奇","已签到","本周第 "+st.days+" 天，+"+st.jifen+" 狗粮"); };
+const sayOk=n=>{ $.log("✅ 签到成功（本周第"+n+"天，+"+(50+(n-1)*5)+" 狗粮)"); $.msg("🐶 哈士奇","✅ 签到成功","本周第 "+n+" 天，+"+(50+(n-1)*5)+" 狗粮"); };
+const saySigned=st=>{ $.log("ℹ️ 今日已签（本周第"+st.days+"天，+"+st.jifen+"狗粮）"); $.msg("🐶 哈士奇","ℹ️ 今日已签","本周第 "+st.days+" 天，+"+st.jifen+" 狗粮"); };
 
 /* ========== 主流程 ========== */
 (async function(){

@@ -1,11 +1,12 @@
 /**
- * 🐶 哈士奇签到 v5.1（QX 修正版）
+ * 🐶 哈士奇签到 v6.1（QX 修正版）
  *
  * ① CK有效 → 签到
  * ② CK失效/无CK → openid免密（usercenter种SID → login.aspx → prelogin_direct?no= → verify）
  * ③ openid失败 → 密码登录 → 签到
  *
- * ★ v5.1 关键修正：QX 的重定向开关叫 opts.redirection，不是 Surge 的 auto-redirect
+ * ★ 关键修正：QX 的重定向开关叫 opts.redirection，不是 Surge 的 auto-redirect
+ * ★ postfix：兼容层 method/redirection 顶层+opts 双写 + 请求方向日志；签到链路零改动
  
  * ★ OID_ONLY：true=openid失败就停不碰密码登录 / false=回落密码登录（推荐）
  */
@@ -25,7 +26,12 @@ const OID_ONLY = false;
 let savedSid=$.getdata(KEY_CK)||"";
 let vs={};
 try{const r=$.getdata(KEY_VS); if(r) vs=JSON.parse(r);}catch(e){vs={};}
-const vsOk=()=>vs&&vs.vs&&(Date.now()-(vs.ts||0)<25*60*1000);
+/* VS 不做时间判废：票的死活只由服务端实测说了算。
+   流程 = 有票直接POST → 被拒则GET换新票 → GET拿不到才刷新Session重登。
+   ts 仅记录最后一次验证可用的时刻，用于日志展示，不参与任何决策。 */
+const vsAge=()=>vs&&vs.vs?Math.max(0,Date.now()-(vs.ts||0)):0;
+const ageTxt=()=>{const m=vsAge()/60000;if(m<60)return m.toFixed(0)+"分钟";const h=m/60;if(h<48)return h.toFixed(1)+"小时";return (h/24).toFixed(1)+"天";};
+const vsOk=()=>!!(vs&&vs.vs);
 
 const B="https://www.haxiaohaios2.com";
 const LOGIN=B+"/aspx3/mobile/login.aspx";
@@ -279,6 +285,8 @@ function postSign(ck,v,g,e,was,cb){
     $.setdata(KEY_CK,savedSid);
     sleep(2500).then(function(){
       getState(ck,function(st){
+        /* 签到/已签确认后刷新 ts：记录最后一次验证可用的时刻（仅日志用） */
+        if(st&&st.signed){vs.ts=Date.now();try{$.setdata(KEY_VS,JSON.stringify(vs));}catch(e){}}
         if(st&&st.signed&&!was){$.log("✅ 签到成功！本周第"+st.days+"天，+"+st.jifen+"狗粮");$.msg("🐶 哈士奇","✅ 签到成功","本周第 "+st.days+" 天，+"+st.jifen+" 狗粮");cb(true,false);}
         else if(st&&st.signed&&was){$.log("ℹ️ 今日已签（本周第"+st.days+"天，+"+st.jifen+"狗粮）");$.msg("🐶 哈士奇","ℹ️ 今日已签","本周第 "+st.days+" 天，+"+st.jifen+" 狗粮");cb(true,false);}
         else if(st){$.log("⚠️ 签到完成但状态未变");cb(true,false);}
@@ -290,7 +298,7 @@ function postSign(ck,v,g,e,was,cb){
 
 !(function(){
   if(!user||!pwd){$.log("❌ 未配置账号密码");return $.done();}
-  dlog("启动 v6.1 | SID:"+(savedSid?savedSid.slice(0,12)+"...":"无")+" | openid:"+(savedOid?"有":"无")+" | VS:"+(vsOk()?"有效":"无效")+" | OID_ONLY:"+OID_ONLY);
+  dlog("启动 v6.1| SID:"+(savedSid?savedSid.slice(0,12)+"...":"无")+" | openid:"+(savedOid?"有":"无")+" | VS:"+(vsOk()?"有缓存("+ageTxt()+")":"无")+" | OID_ONLY:"+OID_ONLY);
 
   if(savedSid){
     $.post({url:AJAX,headers:{"User-Agent":UA,"Content-Type":"application/x-www-form-urlencoded","Cookie":buildCk(savedSid),"Referer":SIGN,"X-Requested-With":"XMLHttpRequest"},body:"control=list2&nowmonth="+(new Date().getMonth()+1)},
@@ -342,7 +350,8 @@ function postSign(ck,v,g,e,was,cb){
       if(pre&&pre.signed){
         $.log("ℹ️ 今日已签（本周第"+pre.days+"天，+"+pre.jifen+"狗粮）");
         $.msg("🐶 哈士奇","ℹ️ 今日已签","本周第 "+pre.days+" 天，+"+pre.jifen+" 狗粮");
-        if(!vsOk()){
+        /* 不按时间判废。缺票才GET；有票直接POST，被拒才refreshVs，还不行才刷新Session重登 */
+        if(!vs.vs){   /* 只在缺票时补一张；不按年龄主动换票 */
           $.get({url:SIGN+"?t="+Date.now(),headers:{"User-Agent":UA,"Cookie":ck2,"Referer":CENTER,"Accept":ACCEPT}},function(eS,rS,bS){
             if(!eS){absorb(rS,ck2);const v=hid(bS,"__VIEWSTATE");if(v)saveVs(v,hid(bS,"__VIEWSTATEGENERATOR")||"1E359395",hid(bS,"__EVENTVALIDATION"));}
             $.setdata(KEY_CK,savedSid);$.done();
@@ -391,6 +400,26 @@ function postSign(ck,v,g,e,was,cb){
   }
 })();
 
+/* ===== postfix：请求规范化（只碰兼容层，签到链路零改动） =====
+   原版只在顶层写 method / redirection，而 QX 的 init() 把 redirection 收进 opts。
+   不同 build 读取位置可能不一致 → 顶层 + opts 双写，消除不确定性。
+   同时打一行真实 method 日志：以日志为准，QX 面板图标不能作为判断依据。        */
+function normReq(no,opts,m){
+  try{
+    no.method=m; opts.method=m;                 // method 双写
+    if(opts.redirection!==undefined) no.redirection=opts.redirection;  // redirection 双写
+    if(Object.keys(opts).length>0) no.opts=opts;
+    reqTag(m,no.url);
+  }catch(e){ if(Object.keys(opts).length>0) no.opts=opts; }
+  return no;
+}
+function reqTag(m,u){
+  try{
+    const dbgS=(typeof $persistentStore!=="undefined"&&$persistentStore.read("hashiqi_log"))
+            || (typeof $prefs!=="undefined"&&$prefs.valueForKey("hashiqi_log"))||"false";
+    if(dbgS==="true"||dbgS==="verbose") console.log("[DEBUG] → "+m+" "+String(u||"").replace(/^https?:\/\/[^/]+/,""));
+  }catch(e){}
+}
 /* ★ init：QX 用 opts.redirection，Surge 用顶层 auto-redirect */
 function init(){
   const isS=function(){return typeof $httpClient!=="undefined";};
@@ -402,7 +431,7 @@ function init(){
     log:function(m){console.log(m);},
     msg:function(t,s,b){return isS()?$notification.post(t,s,b):$notify(t,s,b);},
     get:function(o,cb){
-      if(isS()) return $httpClient.get(o,cb);
+      if(isS()){ o.method="GET"; reqTag("GET",o.url); return $httpClient.get(o,cb); }
       /* QX：把 auto-redirect 转成 opts.redirection */
       var no={},opts={};
       for(var k in o){
@@ -410,18 +439,18 @@ function init(){
         else if(k==="opts"){ var p=o.opts||{}; for(var q in p) opts[q]=p[q]; }
         else no[k]=o[k];
       }
-      if(Object.keys(opts).length>0) no.opts=opts;
+      normReq(no,opts,"GET");
       return $task.fetch(no).then(function(r){cb(null,r,r.body);},function(e){cb(e);});
     },
     post:function(o,cb){
-      if(isS()) return $httpClient.post(o,cb);
+      if(isS()){ o.method="POST"; reqTag("POST",o.url); return $httpClient.post(o,cb); }
       var no={},opts={};
       for(var k in o){
         if(k==="auto-redirect"){ opts.redirection=(o[k]!==false); }
         else if(k==="opts"){ var p=o.opts||{}; for(var q in p) opts[q]=p[q]; }
         else no[k]=o[k];
       }
-      if(Object.keys(opts).length>0) no.opts=opts;
+      normReq(no,opts,"POST");
       return $task.fetch(no).then(function(r){cb(null,r,r.body);},function(e){cb(e);});
     },
     done:function(v){$done(v);}

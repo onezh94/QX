@@ -1,236 +1,232 @@
 /**
- * 🐶 哈士奇签到（自动登录版 v3.6 - openid免密换Session）
- * BoxJs 容器: hashiqi.app.sub
- * keys: hashiqi_user / hashiqi_pwd / hashiqi_cookie(自动) / hashiqi_viewstate(自动) / hashiqi_openid(自动) / hashiqi_log
- * 流程: CK有效→签到 | CK失效→openid换Session→签到 | 换不动→密码登录→签到
- * v3.6: 新增 dt_cookie_openid_remember 免密换Session；修 vsRetry 清零bug；Cookie全量保存
+ * 🐶 哈士奇签到 v5.1（QX 修正版）
+ *
+ * ① CK有效 → 签到
+ * ② CK失效/无CK → openid免密（usercenter种SID → login.aspx → prelogin_direct?no= → verify）
+ * ③ openid失败 → 密码登录 → 签到
+ *
+ * ★ v5.1 关键修正：QX 的重定向开关叫 opts.redirection，不是 Surge 的 auto-redirect
+ 
+ * ★ OID_ONLY：true=openid失败就停不碰密码登录 / false=回落密码登录（推荐）
  */
 const $ = init();
 
-// ========== 配置 ==========
-const KEY_USER = "hashiqi_user";
-const KEY_PWD = "hashiqi_pwd";
-const KEY_CK = "hashiqi_cookie";
-const KEY_VS = "hashiqi_viewstate";
-const KEY_OID = "hashiqi_openid";
-const KEY_LOG = "hashiqi_log";
-const user = $.getdata(KEY_USER) || "";
-const pwd = $.getdata(KEY_PWD) || "";
-let savedCk = $.getdata(KEY_CK) || "";
-let savedOid = $.getdata(KEY_OID) || "";   // ★ 长期openid凭证
-const logLevel = ($.getdata(KEY_LOG) || "false").toString();
-const debug = logLevel === "true" || logLevel === "verbose";
-const verbose = logLevel === "verbose";
+const KEY_USER="hashiqi_user", KEY_PWD="hashiqi_pwd", KEY_CK="hashiqi_cookie";
+const KEY_VS="hashiqi_viewstate", KEY_OID="hashiqi_openid";
 
-let vsCache = {};
-try { const raw = $.getdata(KEY_VS); if (raw) vsCache = JSON.parse(raw); } catch(e) { vsCache = {}; }
-const vsCacheValid = () => vsCache && vsCache.vs && (Date.now() - (vsCache.ts || 0) < 25 * 60 * 1000);
+const user=$.getdata(KEY_USER)||"", pwd=$.getdata(KEY_PWD)||"";
+const savedOid=$.getdata(KEY_OID)||"";
+const dbg=($.getdata("hashiqi_log")||"false").toString();
+const debug=dbg==="true"||dbg==="verbose";
 
-const BASE = "https://www.haxiaohaios2.com";
-const LOGIN = BASE + "/aspx3/mobile/login.aspx";
-const SIGN = BASE + "/aspx3/mobile/qiandao.aspx";
-const CENTER = BASE + "/aspx3/mobile/usercenter.aspx?action=index";
-const AJAX_URL = BASE + "/ashx/Honor.ashx";
-const UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3.1 Mobile/15E148 Safari/604.1";
+/* ★★★ 开关：false=openid失败回落密码登录（保证签到） / true=失败就停 */
+const OID_ONLY = false;
 
-const dlog = (...a) => { if (debug) $.log("[DEBUG] " + a.map(x => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(" ")); };
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+let savedSid=$.getdata(KEY_CK)||"";
+let vs={};
+try{const r=$.getdata(KEY_VS); if(r) vs=JSON.parse(r);}catch(e){vs={};}
+const vsOk=()=>vs&&vs.vs&&(Date.now()-(vs.ts||0)<25*60*1000);
 
-// ★ 从CK中抽取openid（原样，不编解码）
-function pickOpenid(ck) {
-  const m = String(ck || "").match(/(?:^|;\s*)dt_cookie_openid_remember=DTcms=([^;]*)/i);
-  return m ? m[1] : "";
-}
-// ★ 保存openid到独立key
-function saveOpenid(ck) {
-  const oid = pickOpenid(ck);
-  if (oid && oid !== savedOid) {
-    savedOid = oid;
-    $.setdata(KEY_OID, oid);
-    dlog("openid已更新: " + oid.slice(0, 12) + "...");
-  }
-}
-// ★ 抽取dt密码字段（非登录密码）
-function pickDtPwd(ck) {
-  const m = String(ck || "").match(/(?:^|;\s*)dt_cookie_user_pwd_remember=DTcms=([^;]*)/i);
-  return m ? m[1] : "";
-}
+const B="https://www.haxiaohaios2.com";
+const LOGIN=B+"/aspx3/mobile/login.aspx";
+const SIGN=B+"/aspx3/mobile/qiandao.aspx";
+const CENTER=B+"/aspx3/mobile/usercenter.aspx?action=index";
+const AJAX=B+"/ashx/Honor.ashx";
+const INDEX2=B+"/aspx3/mobile/index2.aspx";
+const UA="Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3.1 Mobile/15E148 Safari/604.1";
+const ACCEPT="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
-function saveVs(vs, vsg, ev) {
-  vsCache = { vs, vsg: vsg || "1E359395", ev: ev || "", ts: Date.now() };
-  $.setdata(KEY_VS, JSON.stringify(vsCache));
-  dlog("VIEWSTATE已缓存: " + vs.slice(0, 30) + "...");
-}
-function clearVs() { vsCache = {}; $.setdata(KEY_VS, ""); dlog("VIEWSTATE缓存已清除"); }
+const dlog=(...a)=>{if(debug)$.log("[DEBUG] "+a.map(x=>typeof x==="object"?JSON.stringify(x):String(x)).join(" "));};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
-function cleanCookieStr(str) {
-  return String(str || "").split("; ").map(part => {
-    const i = part.indexOf("=");
-    if (i < 0) return "";
-    const k = part.slice(0, i).trim();
-    let v = part.slice(i + 1).trim();
-    const semi = v.indexOf(";");
-    if (semi > 0) v = v.slice(0, semi).trim();
-    return k + "=" + v;
-  }).filter(p => p.includes("=")).join("; ");
+function buildCk(sid){
+  if(!sid) return "";
+  return "ASP.NET_SessionId="+sid
+    +"; dt_cookie_remember=DTcms=0"
+    +"; dt_cookie_user_name_remember=DTcms="+user
+    +"; dt_cookie_user_pwd_remember=DTcms="+pwd;
 }
-function collectInputs(html) {
-  const out = {}; const re = /<input[^>]*>/gi; let m;
-  while ((m = re.exec(html))) {
-    const nm = m[0].match(/name=["']([^"']+)["']/i);
-    if (nm) out[nm[1]] = (m[0].match(/value=["']([^"']*)["']/i) || [])[1] || "";
-  }
-  return out;
+/* ★ openid 专用 Cookie（3段，无 remember，浏览器实测格式） */
+function ockRaw(withSid){
+  const s=(withSid&&savedSid?"ASP.NET_SessionId="+savedSid+"; ":"")
+    +"dt_cookie_openid_remember=DTcms="+savedOid
+    +"; dt_cookie_user_name_remember=DTcms="+encodeURIComponent(user)
+    +"; dt_cookie_user_pwd_remember=DTcms="+pwd;
+  return s;
 }
-function pickHidden(html, name) {
-  html = String(html || "");
-  const pats = [new RegExp(`name=["']${name}["'][^>]*value=["']([^"']*)["']`, "i"),
-                new RegExp(`value=["']([^"']*)["']\\s*name=["']${name}["']`, "i")];
-  for (const re of pats) { const m = html.match(re); if (m && m[1]) return m[1]; }
+function saveSid(resp){
+  const sc=resp&&resp.headers&&(resp.headers["Set-Cookie"]||resp.headers["set-cookie"]);
+  if(!sc) return savedSid;
+  const arr=Array.isArray(sc)?sc:[sc];
+  const m=arr.join("; ").match(/ASP\.NET_SessionId=([^;]*)/i);
+  if(m&&m[1]&&m[1]!==savedSid){savedSid=m[1];$.setdata(KEY_CK,savedSid);dlog("  SID→"+savedSid.slice(0,12));}
+  return savedSid;
+}
+const absorb=(r,ck)=>{saveSid(r);return ck;};
+
+function stOf(r){
+  if(!r) return undefined;
+  if(typeof r.status==="number") return r.status;
+  if(typeof r.statusCode==="number") return r.statusCode;
+  if(typeof r.status_code==="number") return r.status_code;
+  if(r.response&&typeof r.response.statusCode==="number") return r.response.statusCode;
+  return undefined;
+}
+function hdOf(r){ if(!r) return null; return r.headers||(r.response&&r.response.headers)||null; }
+function Lof(r){ const h=hdOf(r); return h?String(h.Location||h.location||""):""; }
+function dumpResp(tag,r){
+  if(!debug) return;
+  dlog(tag+" keys=["+(r?Object.keys(r).join(","):"null")+"] sc="+stOf(r)+" loc="+(Lof(r)||"(无)"));
+}
+function hid(h,n){
+  h=String(h||"");
+  const p=[new RegExp("name=[\"']"+n+"[\"'][^>]*value=[\"']([^\"']*)[\"']","i"),
+           new RegExp("value=[\"']([^\"']*)[\"']\\s*name=[\"']"+n+"[\"']","i")];
+  for(let i=0;i<p.length;i++){const m=h.match(p[i]);if(m&&m[1])return m[1];}
   return "";
 }
-function ckFrom(resp) {
-  const sc = resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]);
-  let ck = "";
-  if (sc) {
-    (Array.isArray(sc) ? sc : [sc]).forEach(line => {
-      const kv = String(line).split(";")[0].trim();
-      const i = kv.indexOf("=");
-      if (i > 0) {
-        const k = kv.slice(0, i).trim(), v = kv.slice(i + 1).trim();
-        const re = new RegExp("(^|;\\s*)" + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "=[^;]*", "i");
-        ck = re.test(ck) ? ck.replace(re, "$1" + k + "=" + v) : (ck ? ck + "; " + k + "=" + v : k + "=" + v);
-      }
+const isLogin=h=>/立即登录|txtUser_sign_in/i.test(String(h||""));
+const ckAlive=b=>{const h=String(b||"");return !(/账号登录|立即登录|重置密码/.test(h)&&!/今日签到|今日已签到|退出|注销/.test(h));};
+function saveVs(v,g,e){if(!v)return;vs={vs:v,vsg:g||"1E359395",ev:e||"",ts:Date.now()};$.setdata(KEY_VS,JSON.stringify(vs));dlog("VS已缓存:"+v.slice(0,30)+"...");}
+function clearVs(){vs={};$.setdata(KEY_VS,"");dlog("VS缓存已清除");}
+function inputs(h){
+  const o={},re=/<input[^>]*>/gi;let m;
+  while((m=re.exec(String(h||"")))){
+    const n=m[0].match(/name=["']([^"']+)["']/i);
+    if(n)o[n[1]]=(m[0].match(/value=["']([^"']*)["']/i)||[])[1]||"";
+  }
+  return o;
+}
+function pickNo(s){
+  const m=String(s||"").match(/prelogin_direct\.aspx\?([^"'>\s]*no=[^"'>\s]+)/i);
+  return m?m[1].replace(/&amp;/g,"&"):"";
+}
+function rd(){ return Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,10); }
+
+/* ★ 手动跟跳转：QX 用 redirection:false，Surge 用 auto-redirect:false，init().get 内部自动适配 */
+function getRaw(url,ck,ref,cb){
+  $.get({url:url,headers:{"User-Agent":UA,"Accept":ACCEPT,"Cookie":ck,"Referer":ref||INDEX2},"auto-redirect":false},
+  function(e,r,b){
+    if(e) return cb(e);
+    dumpResp("  [raw]",r);
+    cb(null,{status:stOf(r),loc:Lof(r),body:String(b||""),raw:r});
+  });
+}
+
+/* ===== openid失败处理 ===== */
+function stopOrFb(tag){
+  if(!OID_ONLY) return false;
+  $.log("⛔ openid失败，跳过密码登录（"+tag+"）");
+  $.msg("🐶 哈士奇","⛔ openid免密失败",tag);
+  $.setdata(KEY_CK,savedSid);
+  $.done();
+  return true;
+}
+
+/* ===== ② openid 免密（按用户抓包链路） ===== */
+function tryOid(cb){
+  if(!savedOid){dlog("无openid，跳过");return cb(null);}
+  dlog("② openid免密（SID:"+(savedSid?savedSid.slice(0,12):"无")+"）");
+  const envVer=(typeof $environment!=="undefined")?JSON.stringify($environment):"(no env)";
+  if(dbg==="verbose") dlog("  env:"+envVer);
+
+  function finish(h){
+    dlog("✓ openid免密成功 SID:"+(savedSid?savedSid.slice(0,12):"无"));
+    $.setdata(KEY_CK,savedSid);
+    saveVs(hid(h,"__VIEWSTATE"),hid(h,"__VIEWSTATEGENERATOR")||"DFA7F655",hid(h,"__EVENTVALIDATION"));
+    cb({ck:buildCk(savedSid),vs:vs.vs,vsg:vs.vsg,ev:vs.ev});
+  }
+  function verify(){
+    getRaw(CENTER+"&rd="+rd(),ockRaw(true),INDEX2,function(e,x){
+      if(e){dlog("  验证失败:"+(e.error||e));return cb(null);}
+      saveSid(x.raw);
+      if(isLogin(x.body)){dlog("  验证：仍是登录页");return cb(null);}
+      dlog("  ✓ 验证通过，已进会员中心");
+      finish(x.body);
     });
   }
-  return ck;
-}
-// ★ 全量合并，不过滤名字，值原样搬运
-function mergeCookies(setCk, existing) {
-  let ck = cleanCookieStr(existing || "");
-  if (!setCk) return ck;
-  (Array.isArray(setCk) ? setCk : [setCk]).forEach(line => {
-    const kv = String(line).split(";")[0].trim();
-    if (!kv.includes("=")) return;
-    const i = kv.indexOf("=");
-    const k = kv.slice(0, i).trim(), v = kv.slice(i + 1).trim();
-    const re = new RegExp("(^|;\\s*)" + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "=[^;]*", "i");
-    ck = re.test(ck) ? ck.replace(re, "$1" + k + "=" + v) : (ck ? ck + "; " + k + "=" + v : k + "=" + v);
-  });
-  return ck;
-}
-
-function parseState(body) {
-  let d;
-  try { d = JSON.parse(String(body || "").replace(/^\uFEFF/, "")); } catch (e) { return null; }
-  const signed = d.signedToday === "True" || d.signedToday === true || d.signedToday === "true";
-  let days = parseInt(d.continuousDays || 0), jifen = parseInt(d.addjifen || 0);
-  if (jifen <= 50) jifen = 50 + (days - 1) * 5;
-  if (days <= 1) {
-    const list = Array.isArray(d.signedDates) ? d.signedDates : [];
-    const now = new Date(), dow = now.getDay(), monday = new Date(now);
-    monday.setDate(now.getDate() - (dow === 0 ? 6 : dow - 1));
-    const fmt = x => x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, '0') + "-" + String(x.getDate()).padStart(2, '0');
-    const limit = dow === 0 ? 6 : dow - 1;
-    let cnt = 0;
-    for (let i = 0; i <= limit; i++) {
-      const dt = new Date(monday); dt.setDate(monday.getDate() + i);
-      const ds = fmt(dt);
-      if (list.some(s => s.signDay === ds || s.signDay === ds.slice(5))) cnt++;
-    }
-    if (cnt > days) days = cnt;
-    if (signed && days <= 0) days = 1;
+  /* 第3步：prelogin_direct?no= */
+  function doPre(q){
+    dlog("  第3步 prelogin_direct no="+(String(q).match(/no=([^&]*)/)||["",q])[1].slice(0,12)+"...");
+    getRaw(B+"/aspx3/mobile/prelogin_direct.aspx?"+q,ockRaw(true),LOGIN,function(e,x){
+      if(e){dlog("  第3步失败:"+(e.error||e));return cb(null);}
+      saveSid(x.raw);
+      dlog("  第3步 sc="+x.status+(x.loc?" → "+x.loc.slice(0,55):""));
+      if(x.loc&&/usercenter/i.test(x.loc)) return verify();
+      if(!isLogin(x.body)&&hid(x.body,"__VIEWSTATE")) return finish(x.body);
+      dlog("  免密失败：仍为登录页 len="+x.body.length);
+      cb(null);
+    });
   }
-  return { signed, days, jifen };
-}
-function isCkValid(body) {
-  const html = String(body || "");
-  return !(/账号登录|立即登录|重置密码/.test(html) && !/今日签到|今日已签到|退出|注销/.test(html));
-}
-function getSignState(ck, cb) {
-  $.post({ url: AJAX_URL, headers: { "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", "Cookie": ck, "Referer": SIGN, "X-Requested-With": "XMLHttpRequest" }, body: "control=list2&nowmonth=" + (new Date().getMonth() + 1) }, (err, resp, body) => {
-    if (err) return cb(null);
-    ck = mergeCookies(resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]), ck);
-    saveOpenid(ck);
-    cb(parseState(body), ck, isCkValid(body));
-  });
-}
-
-// ★★★ 用openid换全新Session（免密）★★★
-function refreshSessionByOpenid(cb) {
-  if (!savedOid) return cb(null);
-  const dtPwd = "";  // 从已存CK里取，见下方调用处传入
-  dlog("尝试用openid刷新Session...");
-  const oidCk = "dt_cookie_remember=DTcms=0; dt_cookie_user_name_remember=DTcms=" + encodeURIComponent(user)
-              + (dtPwd ? "; dt_cookie_user_pwd_remember=DTcms=" + dtPwd : "")
-              + "; dt_cookie_openid_remember=DTcms=" + savedOid;
-  $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": oidCk, "Referer": CENTER, "Accept": "text/html" } }, (err, resp, body) => {
-    if (err) { dlog("openid刷新请求失败"); return cb(null); }
-    const h = String(body || "");
-    let ck = mergeCookies(resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]), oidCk);
-    const newSid = (ck.match(/ASP.NET_SessionId=([^;]*)/i) || [])[1] || "";
-    const vs = pickHidden(h, "__VIEWSTATE");
-    // 被弹回登录页 或 拿不到新Session+VS → 失败
-    if (/txtUser_sign_in|立即登录|账号登录/.test(h) && !vs) {
-      dlog("openid刷新失败：仍被弹登录页");
-      return cb(null);
-    }
-    if (!vs) { dlog("openid刷新失败：无VIEWSTATE"); return cb(null); }
-    dlog("✓ openid刷新Session成功，新SessionId:" + newSid.slice(0, 12) + "... VIEWSTATE:有");
-    $.setdata(KEY_CK, ck);
-    saveOpenid(ck);
-    saveVs(vs, pickHidden(h, "__VIEWSTATEGENERATOR") || "1E359395", pickHidden(h, "__EVENTVALIDATION"));
-    cb({ ck, vs, vsg: pickHidden(h, "__VIEWSTATEGENERATOR") || "1E359395", ev: pickHidden(h, "__EVENTVALIDATION") });
-  });
+  /* 第2步：login.aspx 期望 302 → prelogin_direct?no= */
+  function doLogin(){
+    getRaw(LOGIN+"?t="+Date.now(),ockRaw(true),INDEX2,function(e,x){
+      if(e){dlog("  第2步失败:"+(e.error||e));return cb(null);}
+      saveSid(x.raw);
+      dlog("  第2步 sc="+x.status+(x.loc?" → "+x.loc.slice(0,60):" (无Location)"));
+      let no=pickNo(x.loc)||pickNo(x.body);
+      if(no) return doPre(no);
+      if(!isLogin(x.body)&&hid(x.body,"__VIEWSTATE")){dlog("  直达签到页");return finish(x.body);}
+      /* 重试：丢弃SID重来 */
+      dlog("  无no，重开Session重试");
+      savedSid="";
+      step0(true);
+    });
+  }
+  /* 第1步：usercenter?rd= 让服务端种 SessionId（用户抓包走法） */
+  function step0(retry){
+    getRaw(CENTER+"&rd="+rd(),ockRaw(false),INDEX2,function(e,x){
+      if(e){dlog("  "+(retry?"重试":"第1步")+" 建Session失败:"+(e.error||e));return cb(null);}
+      saveSid(x.raw);
+      dlog("  "+(retry?"重试":"第1步")+" usercenter→ SID:"+(savedSid?savedSid.slice(0,12):"无")+" sc="+x.status);
+      if(!savedSid){ if(retry) return cb(null); return step0_legacy(); }
+      doLogin();
+    });
+  }
+  /* 兜底：usercenter 没种 SID，改打 index2.aspx */
+  function step0_legacy(){
+    getRaw(INDEX2,ockRaw(false),INDEX2,function(e,x){
+      if(e){dlog("  兜底建Session失败");return cb(null);}
+      saveSid(x.raw);
+      dlog("  兜底 index2→ SID:"+(savedSid?savedSid.slice(0,12):"无"));
+      if(!savedSid) return cb(null);
+      doLogin();
+    });
+  }
+  if(savedSid) return doLogin();
+  step0(false);
 }
 
-function refreshVs(ck, cb) {
-  dlog("尝试用现有CK刷新VIEWSTATE...");
-  $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": ck, "Referer": CENTER, "Accept": "text/html" } }, (err, resp, body) => {
-    if (err) return cb(null);
-    const h = String(body || "");
-    ck = mergeCookies(resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]), ck);
-    saveOpenid(ck);
-    const vs = pickHidden(h, "__VIEWSTATE");
-    if (!vs) return cb(null);
-    saveVs(vs, pickHidden(h, "__VIEWSTATEGENERATOR") || "1E359395", pickHidden(h, "__EVENTVALIDATION"));
-    $.setdata(KEY_CK, ck);
-    cb({ ck, vs, vsg: vsCache.vsg, ev: vsCache.ev });
-  });
-}
-
-// ========== 密码登录（兜底，顺手刷openid） ==========
-function doLogin(cb) {
-  dlog("开始密码登录...");
-  $.get({ url: LOGIN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Accept": "text/html" } }, (err, resp, body) => {
-    if (err) { dlog("登录页失败"); return cb(null); }
-    let ck = cleanCookieStr(ckFrom(resp));
-    if (!ck) { dlog("无Session"); return cb(null); }
-    ck += "; dt_cookie_remember=DTcms=0; dt_cookie_user_name_remember=DTcms=" + user + "; dt_cookie_user_pwd_remember=DTcms=" + pwd;
-    const inputs = collectInputs(String(body || ""));
-    const f = Object.assign({}, inputs, { __EVENTTARGET: "btnLogin", __EVENTARGUMENT: "", txtUser_sign_in: user, txtPwd_sign_in: pwd, save_pass: "", btnLogin: "立即登录" });
-    const b = Object.keys(f).map(k => encodeURIComponent(k) + "=" + encodeURIComponent(f[k])).join("&");
-    $.post({ url: LOGIN, headers: { "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", "Referer": LOGIN, "Cookie": ck }, body: b }, (e2, r2, b2) => {
-      if (e2) { dlog("登录POST失败"); return cb(null); }
-      ck = mergeCookies(r2.headers && (r2.headers["Set-Cookie"] || r2.headers["set-cookie"]), ck);
-      $.get({ url: LOGIN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": ck, "Referer": LOGIN, "Accept": "text/html" } }, (e3, r3, b3) => {
-        if (e3) { dlog("验证失败"); return cb(null); }
-        const vh = String(b3 || "");
-        ck = cleanCookieStr(mergeCookies(r3.headers && (r3.headers["Set-Cookie"] || r3.headers["set-cookie"]), ck));
-        const ok = /usercenter/i.test(r3.url || "") || (/退出|积分|余额|个人中心/i.test(vh) && !/立即登录|txtUser_sign_in/i.test(vh));
-        if (!ok) { dlog("登录失败"); return cb(null); }
-        dlog("✓ 密码登录成功，CK长度:" + ck.length);
-        $.setdata(KEY_CK, ck); savedCk = ck;
-        saveOpenid(ck);            // ★ 顺手刷新长期凭证
-        clearVs();
-        sleep(800).then(() => {
-          $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": ck, "Referer": CENTER, "Accept": "text/html" } }, (eW, rW, bW) => {
-            if (!eW && rW) { ck = mergeCookies(rW.headers && (rW.headers["Set-Cookie"] || rW.headers["set-cookie"]), ck); saveOpenid(ck); }
-            const vs = pickHidden(String(bW || ""), "__VIEWSTATE");
-            if (vs) saveVs(vs, pickHidden(String(bW || ""), "__VIEWSTATEGENERATOR") || "1E359395", pickHidden(String(bW || ""), "__EVENTVALIDATION"));
-            dlog("预热签到页 " + (eW ? "失败" : "完成") + "，VIEWSTATE:" + (vs ? "有" : "无"));
-            $.setdata(KEY_CK, ck);
-            sleep(300).then(() => cb(ck));
+/* ===== ③ 密码登录 ===== */
+function doLoginPwd(cb){
+  dlog("密码登录");
+  $.get({url:LOGIN+"?t="+Date.now(),headers:{"User-Agent":UA,"Accept":ACCEPT}},function(e,r,b){
+    if(e){dlog("登录页失败");return cb(null);}
+    saveSid(r);
+    if(!savedSid){dlog("无Session");return cb(null);}
+    const ck=buildCk(savedSid);
+    const f=Object.assign({},inputs(b),{__EVENTTARGET:"btnLogin",__EVENTARGUMENT:"",
+      txtUser_sign_in:user,txtPwd_sign_in:pwd,save_pass:"on",btnLogin:"立即登录"});
+    const bd=Object.keys(f).map(function(k){return encodeURIComponent(k)+"="+encodeURIComponent(f[k]);}).join("&");
+    $.post({url:LOGIN,headers:{"User-Agent":UA,"Content-Type":"application/x-www-form-urlencoded","Referer":LOGIN,"Cookie":ck},body:bd},function(e2,r2){
+      if(e2){dlog("登录POST失败");return cb(null);}
+      saveSid(r2);
+      const ck2=buildCk(savedSid);
+      $.get({url:LOGIN+"?t="+Date.now(),headers:{"User-Agent":UA,"Cookie":ck2,"Referer":LOGIN,"Accept":ACCEPT}},function(e3,r3,b3){
+        if(e3){dlog("验证失败");return cb(null);}
+        saveSid(r3);
+        const ok=/usercenter/i.test(String(r3.url||""))||(/退出|积分|余额|个人中心/i.test(b3)&&!/立即登录|txtUser_sign_in/i.test(b3));
+        if(!ok){dlog("登录失败");return cb(null);}
+        dlog("✓ 登录成功 SID:"+savedSid.slice(0,12));
+        $.setdata(KEY_CK,savedSid);clearVs();
+        sleep(500).then(function(){
+          $.get({url:SIGN+"?t="+Date.now(),headers:{"User-Agent":UA,"Cookie":buildCk(savedSid),"Referer":CENTER,"Accept":ACCEPT}},function(eW,rW,bW){
+            saveSid(rW);
+            const v=hid(bW,"__VIEWSTATE");
+            if(v)saveVs(v,hid(bW,"__VIEWSTATEGENERATOR")||"1E359395",hid(bW,"__EVENTVALIDATION"));
+            dlog("预热签到页 "+(eW?"失败":"完成"));
+            $.setdata(KEY_CK,savedSid);
+            sleep(300).then(function(){cb(buildCk(savedSid));});
           });
         });
       });
@@ -238,163 +234,196 @@ function doLogin(cb) {
   });
 }
 
-function postSign(ck, vs, vsg, ev, cb) {
-  const f = { __EVENTTARGET: "_lbtqd", __EVENTARGUMENT: "", __VIEWSTATE: vs, __VIEWSTATEGENERATOR: vsg };
-  if (ev) f.__EVENTVALIDATION = ev;
-  const b = Object.keys(f).map(k => encodeURIComponent(k) + "=" + encodeURIComponent(f[k])).join("&");
-  $.post({ url: SIGN, headers: { "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", "Cookie": ck, "Referer": SIGN }, body: b }, (err, resp, body) => {
-    if (err) { cb(false, false); return; }
-    ck = mergeCookies(resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]), ck);
-    saveOpenid(ck);
-    const nv = pickHidden(String(body || ""), "__VIEWSTATE");
-    if (nv && nv !== vs) saveVs(nv, pickHidden(String(body || ""), "__VIEWSTATEGENERATOR") || "1E359395", pickHidden(String(body || ""), "__EVENTVALIDATION"));
-    $.setdata(KEY_CK, ck);
-    sleep(2500).then(() => {
-      getSignState(ck, (st) => {
-        if (st && st.signed) { $.log("✅ 签到成功！本周第" + st.days + "天，+" + st.jifen + "狗粮"); $.msg("🐶 哈士奇", "✅ 签到成功", "本周第 " + st.days + " 天，+" + st.jifen + " 狗粮"); cb(true, false); }
-        else if (st) { $.log("⚠️ 签到完成但状态未变"); $.msg("🐶 哈士奇", "⚠️ 未生效", "请手动确认"); cb(true, false); }
-        else cb(false, true);
+function parseState(b){
+  let d=null;
+  try{d=JSON.parse(String(b||"").replace(/^\uFEFF/,""));}catch(e){return null;}
+  if(!d)return null;
+  const raw=d.signedToday;
+  const s=raw===true||/^(true|1|yes|y|t)$/i.test(String(raw===null||raw===undefined?"":raw));
+  let days=parseInt(d.continuousDays||0),jf=parseInt(d.addjifen||0);
+  if(jf<=50)jf=50+(days-1)*5;
+  if(days<=1){
+    const l=Array.isArray(d.signedDates)?d.signedDates:[];
+    const n=new Date(),dw=n.getDay(),m=new Date(n);
+    m.setDate(n.getDate()-(dw===0?6:dw-1));
+    const f=function(x){return x.getFullYear()+"-"+String(x.getMonth()+1).padStart(2,'0')+"-"+String(x.getDate()).padStart(2,'0');};
+    let c=0;
+    for(let i=0;i<=(dw===0?6:dw-1);i++){const t=new Date(m);t.setDate(m.getDate()+i);const ds=f(t);for(let j=0;j<l.length;j++){if(l[j].signDay===ds||l[j].signDay===ds.slice(5)){c++;break;}}}
+    if(c>days)days=c;
+    if(s&&days<=0)days=1;
+  }
+  return {signed:s,days:days,jifen:jf};
+}
+function getState(ck,cb){
+  $.post({url:AJAX,headers:{"User-Agent":UA,"Content-Type":"application/x-www-form-urlencoded","Cookie":ck,"Referer":SIGN,"X-Requested-With":"XMLHttpRequest"},body:"control=list2&nowmonth="+(new Date().getMonth()+1)},
+  function(e,r,b){absorb(r,ck);if(e)return cb(null,ck,false);cb(parseState(b),ck,ckAlive(b));});
+}
+function refreshVs(ck,cb){
+  $.get({url:SIGN+"?t="+Date.now(),headers:{"User-Agent":UA,"Cookie":ck,"Referer":CENTER,"Accept":ACCEPT}},function(e,r,b){
+    if(e)return cb(null);absorb(r,ck);
+    const h=String(b||""),v=hid(h,"__VIEWSTATE");
+    if(!v)return cb(null);
+    saveVs(v,hid(h,"__VIEWSTATEGENERATOR")||"1E359395",hid(h,"__EVENTVALIDATION"));
+    cb({ck:ck,vs:v,vsg:vs.vsg,ev:vs.ev});
+  });
+}
+function postSign(ck,v,g,e,was,cb){
+  const f={__EVENTTARGET:"_lbtqd",__EVENTARGUMENT:"",__VIEWSTATE:v,__VIEWSTATEGENERATOR:g};
+  if(e)f.__EVENTVALIDATION=e;
+  const bd=Object.keys(f).map(function(k){return encodeURIComponent(k)+"="+encodeURIComponent(f[k]);}).join("&");
+  $.post({url:SIGN,headers:{"User-Agent":UA,"Content-Type":"application/x-www-form-urlencoded","Cookie":ck,"Referer":SIGN},body:bd},function(err,r,bd2){
+    if(err){cb(false,false);return;}
+    absorb(r,ck);
+    const nv=hid(bd2,"__VIEWSTATE");
+    if(nv&&nv!==v)saveVs(nv,hid(bd2,"__VIEWSTATEGENERATOR")||"1E359395",hid(bd2,"__EVENTVALIDATION"));
+    $.setdata(KEY_CK,savedSid);
+    sleep(2500).then(function(){
+      getState(ck,function(st){
+        if(st&&st.signed&&!was){$.log("✅ 签到成功！本周第"+st.days+"天，+"+st.jifen+"狗粮");$.msg("🐶 哈士奇","✅ 签到成功","本周第 "+st.days+" 天，+"+st.jifen+" 狗粮");cb(true,false);}
+        else if(st&&st.signed&&was){$.log("ℹ️ 今日已签（本周第"+st.days+"天，+"+st.jifen+"狗粮）");$.msg("🐶 哈士奇","ℹ️ 今日已签","本周第 "+st.days+" 天，+"+st.jifen+" 狗粮");cb(true,false);}
+        else if(st){$.log("⚠️ 签到完成但状态未变");cb(true,false);}
+        else cb(false,true);
       });
     });
   });
 }
 
-// ========== 主流程 ==========
-!(async () => {
-  if (!user || !pwd) { $.log("❌ 未配置账号密码"); $.msg("🐶 哈士奇", "❌ 未配置", "请设置 hashiqi_user / hashiqi_pwd"); return $.done(); }
-  dlog("启动 v3.6 | CK:" + savedCk.length + " | openid:" + (savedOid ? "有" : "无") + " | VS:" + (vsCacheValid() ? "有效" : "无效") + " | 日志:" + logLevel);
+!(function(){
+  if(!user||!pwd){$.log("❌ 未配置账号密码");return $.done();}
+  dlog("启动 v6.1 | SID:"+(savedSid?savedSid.slice(0,12)+"...":"无")+" | openid:"+(savedOid?"有":"无")+" | VS:"+(vsOk()?"有效":"无效")+" | OID_ONLY:"+OID_ONLY);
 
-  if (savedCk && savedCk.length > 0) {
-    $.post({ url: AJAX_URL, headers: { "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", "Cookie": savedCk, "Referer": SIGN, "X-Requested-With": "XMLHttpRequest" }, body: "control=list2&nowmonth=" + (new Date().getMonth() + 1) }, (err, resp, body) => {
-      savedCk = mergeCookies(resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]), savedCk);
-      saveOpenid(savedCk);
-      if (!err && isCkValid(body)) {
-        dlog("CK有效，直接签到");
-        runSign(savedCk, vsCacheValid());
-      } else {
-        // ★ CK失效 → 先试openid
-        dlog("CK已失效，优先尝试openid刷新Session");
-        $.log("🔄 CK 已失效，尝试 openid 免密刷新...");
-        const dtPwd = pickDtPwd(savedCk);
-        tryOpenidThenSign(dtPwd, 0);
+  if(savedSid){
+    $.post({url:AJAX,headers:{"User-Agent":UA,"Content-Type":"application/x-www-form-urlencoded","Cookie":buildCk(savedSid),"Referer":SIGN,"X-Requested-With":"XMLHttpRequest"},body:"control=list2&nowmonth="+(new Date().getMonth()+1)},
+    function(e,r,b){
+      saveSid(r);
+      const ck=buildCk(savedSid);
+      if(!e&&ckAlive(b)){dlog("① CK有效 → 签到");runSign(ck,vsOk());}
+      else{
+        dlog("① CK失效 → ② openid");
+        $.log("🔄 CK失效，尝试openid免密...");
+        tryOid(function(x){
+          if(x){$.log("✅ openid免密成功");return runSign(x.ck,true);}
+          if(stopOrFb("CK失效且openid失败"))return;
+          fb();
+        });
       }
     });
-  } else {
-    dlog("无CK，直接密码登录");
-    $.log("🔄 无 Cookie，正在登录...");
-    doLogin((n) => { if (!n) { $.msg("🐶 哈士奇", "❌ 登录失败", "请检查账号密码"); return $.done(); } runSign(n, false); });
-  }
-
-  // ★ openid刷新 → 成功签到 / 失败回落密码登录
-  function tryOpenidThenSign(dtPwd, round) {
-    if (!savedOid) { dlog("无openid，直接密码登录"); return doLoginFallback(); }
-    const oidCk2 = "dt_cookie_remember=DTcms=0; dt_cookie_user_name_remember=DTcms=" + encodeURIComponent(user)
-                 + (dtPwd ? "; dt_cookie_user_pwd_remember=DTcms=" + dtPwd : "")
-                 + "; dt_cookie_openid_remember=DTcms=" + savedOid;
-    $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": oidCk2, "Referer": CENTER, "Accept": "text/html" } }, (err, resp, body) => {
-      const h = String(body || "");
-      let ck = mergeCookies(resp.headers && (resp.headers["Set-Cookie"] || resp.headers["set-cookie"]), oidCk2);
-      const vs = pickHidden(h, "__VIEWSTATE");
-      if (err || (!vs && /txtUser_sign_in|立即登录|账号登录/.test(h))) {
-        dlog("openid免密失败（第" + (round+1) + "次），回落密码登录");
-        $.log("⚠️ openid 免密失败，回落密码登录...");
-        return doLoginFallback();
-      }
-      if (!vs) { dlog("openid刷新无VS，回落密码登录"); return doLoginFallback(); }
-      const sid = (ck.match(/ASP.NET_SessionId=([^;]*)/i) || [])[1] || "";
-      dlog("✓ openid免密成功，新SessionId:" + sid.slice(0,12) + "...");
-      $.log("✅ openid 免密刷新 Session 成功");
-      $.setdata(KEY_CK, ck); savedCk = ck; saveOpenid(ck);
-      saveVs(vs, pickHidden(h, "__VIEWSTATEGENERATOR") || "1E359395", pickHidden(h, "__EVENTVALIDATION"));
-      runSign(ck, true);
+  }else{
+    dlog("无SID → ② openid优先");
+    if(savedOid)$.log("🔄 无CK，尝试openid免密...");
+    tryOid(function(x){
+      if(x){$.log("✅ openid免密成功");return runSign(x.ck,true);}
+      if(stopOrFb("无CK且openid失败"))return;
+      fb();
     });
   }
-  function doLoginFallback() {
-    doLogin((n) => { if (!n) { $.msg("🐶 哈士奇", "❌ 登录失败", "请检查账号密码"); return $.done(); } runSign(n, false); });
+
+  function fb(){
+    doLoginPwd(function(n){
+      if(!n){$.msg("🐶 哈士奇","❌ 登录失败","请检查账号密码");return $.done();}
+      runSign(n,false);
+    });
   }
-
-  let vsRetry = 0;
-  const MAX_VS_RETRY = 2;
-  let loginRetry = 0;      // ★ 修bug：本次运行累计重登次数，不在成功路径清零
-  const MAX_LOGIN_RETRY = 2;
-
-  function runSign(ck, useCachedVs) {
-    getSignState(ck, (preSt, ck2, valid) => {
-      if (!valid && preSt === null) {
-        if (loginRetry < MAX_LOGIN_RETRY) {
-          loginRetry++;
-          dlog("状态获取时CK过期，尝试openid/密码重登 " + loginRetry + "/" + MAX_LOGIN_RETRY);
-          clearVs();
-          return tryOpenidThenSign(pickDtPwd(savedCk), 0);
-        }
-        $.log("❌ 重登重试" + MAX_LOGIN_RETRY + "次仍失败");
-        return $.done();
-      }
-      if (preSt && preSt.signed) {
-        $.log("ℹ️ 今日已签（本周第" + preSt.days + "天，+" + preSt.jifen + "狗粮）");
-        $.msg("🐶 哈士奇", "ℹ️ 今日已签", "本周第 " + preSt.days + " 天，+" + preSt.jifen + " 狗粮");
-        if (!vsCacheValid()) {
-          $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": ck2, "Referer": CENTER, "Accept": "text/html" } }, (eS, rS, bS) => {
-            if (!eS) {
-              ck2 = mergeCookies(rS.headers && (rS.headers["Set-Cookie"] || rS.headers["set-cookie"]), ck2);
-              saveOpenid(ck2);
-              const vs = pickHidden(String(bS || ""), "__VIEWSTATE");
-              if (vs) saveVs(vs, pickHidden(String(bS || ""), "__VIEWSTATEGENERATOR") || "1E359395", pickHidden(String(bS || ""), "__EVENTVALIDATION"));
-              $.setdata(KEY_CK, ck2);
-              dlog("顺手缓存VS: " + (vs ? "成功" : "失败"));
-            }
-            $.done();
+  let vr=0,lr=0;const MV=2,ML=2;
+  function runSign(ck,cached){
+    getState(ck,function(pre,ck2,valid){
+      if(!valid&&pre===null){
+        if(lr<ML){
+          lr++;clearVs();savedSid="";
+          return tryOid(function(x){
+            if(x)return runSign(x.ck,true);
+            if(stopOrFb("会话失效且openid失败"))return;
+            return fb();
           });
-        } else { dlog("VS缓存已有效"); $.done(); }
+        }
+        $.log("❌ 重登"+ML+"次仍失败");return $.done();
+      }
+      const was=!!(pre&&pre.signed);
+      if(pre&&pre.signed){
+        $.log("ℹ️ 今日已签（本周第"+pre.days+"天，+"+pre.jifen+"狗粮）");
+        $.msg("🐶 哈士奇","ℹ️ 今日已签","本周第 "+pre.days+" 天，+"+pre.jifen+" 狗粮");
+        if(!vsOk()){
+          $.get({url:SIGN+"?t="+Date.now(),headers:{"User-Agent":UA,"Cookie":ck2,"Referer":CENTER,"Accept":ACCEPT}},function(eS,rS,bS){
+            if(!eS){absorb(rS,ck2);const v=hid(bS,"__VIEWSTATE");if(v)saveVs(v,hid(bS,"__VIEWSTATEGENERATOR")||"1E359395",hid(bS,"__EVENTVALIDATION"));}
+            $.setdata(KEY_CK,savedSid);$.done();
+          });
+        }else{$.done();}
         return;
       }
-      if (useCachedVs && vsCache.vs) {
-        dlog("使用缓存VIEWSTATE直接POST");
-        return postSign(ck2, vsCache.vs, vsCache.vsg, vsCache.ev, (ok, needR) => {
-          if (ok) return $.done();
-          if (needR) refreshVs(ck2, (r) => {
-            if (!r) { clearVs(); return tryOpenidThenSign(pickDtPwd(savedCk), 0); }
-            postSign(r.ck, r.vs, r.vsg, r.ev, () => $.done());
+      if(cached&&vs.vs){
+        return postSign(ck2,vs.vs,vs.vsg,vs.ev,was,function(ok,needR){
+          if(ok||!needR)return $.done();
+          return refreshVs(ck2,function(r){
+            if(!r){
+              clearVs();
+              return tryOid(function(x){
+                if(x)return runSign(x.ck,true);
+                if(stopOrFb("刷新VS失败且openid失败"))return;
+                return fb();
+              });
+            }
+            postSign(r.ck,r.vs,r.vsg,r.ev,was,function(){$.done();});
           });
         });
       }
-      $.get({ url: SIGN + "?t=" + Date.now(), headers: { "User-Agent": UA, "Cookie": ck2, "Referer": CENTER, "Accept": "text/html" } }, (e4, r4, b4) => {
-        if (e4) { $.log("❌ 签到页失败"); return $.done(); }
-        const hs = String(b4 || "");
-        ck2 = mergeCookies(r4.headers && (r4.headers["Set-Cookie"] || r4.headers["set-cookie"]), ck2);
-        saveOpenid(ck2);
-        const vs = pickHidden(hs, "__VIEWSTATE"), vsg = pickHidden(hs, "__VIEWSTATEGENERATOR") || "1E359395", ev = pickHidden(hs, "__EVENTVALIDATION");
-        if (!vs) {
-          if (vsRetry < MAX_VS_RETRY) {
-            vsRetry++;
-            $.log("⚠️ 签到页返回无表单页面，重登重试 " + vsRetry + "/" + MAX_VS_RETRY);
-            clearVs();
-            return tryOpenidThenSign(pickDtPwd(savedCk), 0);
+      $.get({url:SIGN+"?t="+Date.now(),headers:{"User-Agent":UA,"Cookie":ck2,"Referer":CENTER,"Accept":ACCEPT}},function(e4,r4,b4){
+        if(e4){$.log("❌ 签到页失败");return $.done();}
+        const hs=String(b4||"");absorb(r4,ck2);
+        const ck3=buildCk(savedSid);
+        const v=hid(hs,"__VIEWSTATE"),g=hid(hs,"__VIEWSTATEGENERATOR")||"1E359395",ev=hid(hs,"__EVENTVALIDATION");
+        if(!v){
+          if(vr<MV){
+            vr++;clearVs();savedSid="";
+            return tryOid(function(x){
+              if(x)return runSign(x.ck,true);
+              if(stopOrFb("无VIEWSTATE且openid失败"))return;
+              return fb();
+            });
           }
-          $.log("❌ 无VIEWSTATE（重试" + vsRetry + "次仍无表单）");
-          return $.done();
+          $.log("❌ 无VIEWSTATE");return $.done();
         }
-        vsRetry = 0;
-        saveVs(vs, vsg, ev);
-        const sa = (hs.match(/[\s\S]{0,500}_lbtqd[\s\S]{0,500}/i) || [""])[0];
-        if (/disabled=["']disabled["'][^>]*_lbtqd/i.test(hs) || /_lbtqd[^>]*disabled["']/i.test(hs) || /今日已签到|已签到成功|明天再来/.test(sa)) { $.log("ℹ️ 今日已签"); return $.done(); }
-        postSign(ck2, vs, vsg, ev, () => $.done());
+        vr=0;saveVs(v,g,ev);
+        const sa=(hs.match(/[\s\S]{0,500}_lbtqd[\s\S]{0,500}/i)||[""])[0];
+        if(/disabled=["']disabled['"][^>]*_lbtqd/i.test(hs)||/_lbtqd[^>]*disabled['"]/i.test(hs)||/今日已签到|已签到成功|明天再来/.test(sa)){$.log("ℹ️ 今日已签（页面判定）");return $.done();}
+        postSign(ck3,v,g,ev,was,function(){$.done();});
       });
     });
   }
 })();
 
-function init() {
-  const isSurge = () => typeof $httpClient !== "undefined";
-  const isQuanX = () => typeof $task !== "undefined";
+/* ★ init：QX 用 opts.redirection，Surge 用顶层 auto-redirect */
+function init(){
+  const isS=function(){return typeof $httpClient!=="undefined";};
+  const isQ=function(){return typeof $task!=="undefined";};
   return {
-    isSurge, isQuanX,
-    getdata: k => isSurge() ? $persistentStore.read(k) : $prefs.valueForKey(k),
-    setdata: (k, v) => isSurge() ? $persistentStore.write(v, k) : $prefs.setValueForKey(v, k),
-    log: m => console.log(m),
-    msg: (t, s, b) => isSurge() ? $notification.post(t, s, b) : $notify(t, s, b),
-    get: (o, cb) => isSurge() ? $httpClient.get(o, cb) : $task.fetch(Object.assign({method:"GET"},o)).then(r=>cb(null,r,r.body),cb),
-    post: (o, cb) => isSurge() ? $httpClient.post(o, cb) : $task.fetch(Object.assign({method:"POST"},o)).then(r=>cb(null,r,r.body),cb),
-    done: v => $done(v)
+    isSurge:isS,isQuanX:isQ,
+    getdata:function(k){return isS()?$persistentStore.read(k):$prefs.valueForKey(k);},
+    setdata:function(k,v){return isS()?$persistentStore.write(v,k):$prefs.setValueForKey(v,k);},
+    log:function(m){console.log(m);},
+    msg:function(t,s,b){return isS()?$notification.post(t,s,b):$notify(t,s,b);},
+    get:function(o,cb){
+      if(isS()) return $httpClient.get(o,cb);
+      /* QX：把 auto-redirect 转成 opts.redirection */
+      var no={},opts={};
+      for(var k in o){
+        if(k==="auto-redirect"){ opts.redirection=(o[k]!==false); }
+        else if(k==="opts"){ var p=o.opts||{}; for(var q in p) opts[q]=p[q]; }
+        else no[k]=o[k];
+      }
+      if(Object.keys(opts).length>0) no.opts=opts;
+      return $task.fetch(no).then(function(r){cb(null,r,r.body);},function(e){cb(e);});
+    },
+    post:function(o,cb){
+      if(isS()) return $httpClient.post(o,cb);
+      var no={},opts={};
+      for(var k in o){
+        if(k==="auto-redirect"){ opts.redirection=(o[k]!==false); }
+        else if(k==="opts"){ var p=o.opts||{}; for(var q in p) opts[q]=p[q]; }
+        else no[k]=o[k];
+      }
+      if(Object.keys(opts).length>0) no.opts=opts;
+      return $task.fetch(no).then(function(r){cb(null,r,r.body);},function(e){cb(e);});
+    },
+    done:function(v){$done(v);}
   };
 }

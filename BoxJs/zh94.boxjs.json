@@ -13,6 +13,7 @@
         "hashiqi_pwd",
         "hashiqi_cookie",
         "hashiqi_viewstate"
+        "hashiqi_openid"
       ],
       "settings": [
         {

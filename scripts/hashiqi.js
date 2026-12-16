@@ -1,5 +1,5 @@
 /**
- * 🐶 哈士奇签到 v6.5
+ * 🐶 哈士奇签到 v6.8（显式method防POST降级）
  * ① CK有效 → 签到   ② CK失效 → openid免密   ③ openid失败 → 密码登录
  * VS 不做时间判废：有票直接POST → 被拒则GET换新票 → 换不到才刷新Session重登
  * 日志 hashiqi_log：未设/false=静默 | true=DEBUG | verbose=额外dump每个请求 sc·Location·Set-Cookie
@@ -20,7 +20,7 @@ const CENTER=B+"/aspx3/mobile/usercenter.aspx?action=index";
 const AJAX  =B+"/ashx/Honor.ashx";
 const INDEX2=B+"/aspx3/mobile/index2.aspx";
 const UA="Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3.1 Mobile/15E148 Safari/604.1";
-const H={"User-Agent":UA,"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"};
+const H={"User-Agent":UA,"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Cache-Control":"no-cache","Pragma":"no-cache"};
 const VSG="1E359395", MV=2, ML=2;     /* VSG=默认generator / MV·ML=签到不通·会话失效的重登上限 */
 
 let sid=$.getdata(KC)||"";
@@ -74,17 +74,29 @@ const dump=(tag,r,b)=>{ if(!vb)return; try{ const h=(r&&r.headers)||{};
   log(tag+" sc="+scOf(r)+" loc="+(h.Location||h.location||"(无)")+" len="+String(b||"").length+" ck="+(h["Set-Cookie"]||h["set-cookie"]?"有":"无"));
 }catch(e){} };
 
+/* ① 显式写 method，不依赖 $.get/$.post 的隐式默认（QX 的 method 默认 GET）
+   ② POST 同样带 redirection:false —— QX 跟随 302 时会把 POST 降级成 GET 并丢 body
+   ③ 302 诊断：verbose 档打出 REDIR，便于定位“POST 被显示成 GET” */
 const getP=(u,ck,ref)=>new Promise(r=>{
-  $.get({url:u,headers:Object.assign({},H,{"Cookie":ck,"Referer":ref||INDEX2,"auto-redirect":false}),opts:{redirection:false}},
+  $.get({url:u,method:"GET",headers:Object.assign({},H,{"Cookie":ck,"Referer":ref||INDEX2,"auto-redirect":false}),
+         opts:{redirection:false}},
   (e,res,b)=>{ if(e){ if(vb)log("GET ERR "+short(u)+" "+(e.error||e)); return r(null); }
     dump("GET "+short(u),res,b); saveSid(res);
-    const L=res.headers||{}; r({body:String(b||""),loc:String(L.Location||L.location||"")}); });
+    const L=res.headers||{};
+    const sc=scOf(res);
+    if(vb&&(sc===301||sc===302||sc===303||sc===307||sc===308)) log("REDIR GET "+short(u)+" "+sc+" → "+short(L.Location||L.location||""));
+    r({body:String(b||""),loc:String(L.Location||L.location||"")}); });
 });
 const postP=(u,ck,bd,ref,xh)=>new Promise(r=>{
-  $.post({url:u,headers:Object.assign({},H,{"Content-Type":"application/x-www-form-urlencoded","Cookie":ck,"Referer":ref||SIGN},xh?{"X-Requested-With":"XMLHttpRequest"}:{}),body:bd},
+  $.post({url:u,method:"POST",headers:Object.assign({},H,{"Content-Type":"application/x-www-form-urlencoded","Cookie":ck,"Referer":ref||SIGN},xh?{"X-Requested-With":"XMLHttpRequest"}:{}),
+          body:bd,opts:{redirection:false}},
   (e,res,b)=>{ if(e){ if(vb)log("POST ERR "+short(u)+" "+(e.error||e)); return r(null); }
     dump("POST "+short(u),res,b); saveSid(res);
-    r({body:String(b||""),url:String((res.headers||{}).Location||res.url||""),raw:res}); });
+    const L=res.headers||{};
+    const sc=scOf(res);
+    if(vb&&(sc===301||sc===302||sc===303)) log("REDIR POST→GET 风险 "+short(u)+" "+sc+" → "+short(L.Location||L.location||"")+"（body已丢，检查QX重写规则）");
+    if(vb&&(sc===307||sc===308)) log("REDIR POST保留 "+short(u)+" "+sc+" → "+short(L.Location||L.location||""));
+    r({body:String(b||""),url:String(L.Location||L.location||res.url||""),sc:sc,raw:res}); });
 });
 
 /* ========== ② openid免密（四跳） ========== */
@@ -106,7 +118,7 @@ function tryOid(){
       return !isLogin(x.body)&&hid(x.body,"__VIEWSTATE")?fin(x.body):null; };
     /* 第2步：login.aspx 期望302→prelogin_direct */
     const doLogin=async()=>{
-      const x=await getP(LOGIN+"?t="+Date.now(),ckO(true),INDEX2); if(!x)return null;
+      const x=await getP(LOGIN,ckO(true),INDEX2); if(!x)return null;
       const n=(x.loc+" "+x.body).match(/prelogin_direct\.aspx\?([^"'>\s]*no=[^"'>\s]+)/i);
       if(n)return doPre(n[1].replace(/&amp;/g,"&"));
       if(!isLogin(x.body)&&hid(x.body,"__VIEWSTATE"))return fin(x.body);
@@ -120,14 +132,14 @@ function tryOid(){
 function loginPwd(){
   return (async()=>{
     log("密码登录");
-    const g=await getP(LOGIN+"?t="+Date.now(),""); if(!g||!sid)return null;
+    const g=await getP(LOGIN,""); if(!g||!sid)return null;
     const o=inputs(g.body);
     o.__EVENTTARGET="btnLogin"; o.txtUser_sign_in=user; o.txtPwd_sign_in=pwd; o.save_pass="on"; o.btnLogin="立即登录";
     const p=await postP(LOGIN,ckW(),enc(o),LOGIN); if(!p)return null;
-    const c=await getP(LOGIN+"?t="+Date.now(),ckW(),LOGIN);
+    const c=await getP(LOGIN,ckW(),LOGIN);
     if(!c||!/usercenter/i.test(c.url)||isLogin(c.body)){ log("登录失败"); return null; }
     log("✓ 登录成功"); $.setdata(KC,sid); noVs();
-    const w=await getP(SIGN+"?t="+Date.now(),ckW(),CENTER); if(w)putVs(w.body);   /* 预热签到页 */
+    const w=await getP(SIGN,ckW(),CENTER); if(w)putVs(w.body);   /* 预热签到页 */
     return ckW();
   })();
 }
@@ -154,7 +166,7 @@ function parseState(b){
   }catch(e){ return null; }
 }
 const state=async ck=>{ const r=await postP(AJAX,ck,"control=list2&nowmonth="+(new Date().getMonth()+1),SIGN,true); return r?{st:parseState(r.body),ok:alive(r.body)}:null; };
-const refreshVs=async ck=>{ const r=await getP(SIGN+"?t="+Date.now(),ck,CENTER); if(!r||!hid(r.body,"__VIEWSTATE"))return null; putVs(r.body); return ckW(); };
+const refreshVs=async ck=>{ const r=await getP(SIGN,ck,CENTER); if(!r||!hid(r.body,"__VIEWSTATE"))return null; putVs(r.body); return ckW(); };
 
 /* 签到：返回 {ok,days}成功 | "novs"无票 | "fail"被拒 | "again"状态未知 */
 async function postSign(ck){
@@ -174,7 +186,7 @@ const saySigned=st=>{ $.log("ℹ️ 今日已签（本周第"+st.days+"天，+"+
 /* ========== 主流程 ========== */
 (async function(){
   if(!user||!pwd){ $.log("❌ 未配置账号密码"); return $.done(); }
-  log("启动 v6.5 | SID:"+(sid?sid.slice(0,12)+"...":"无")+" | openid:"+(oid?"有":"无")+" | VS:"+(vs.vs?"有":"无"));
+  log("启动 v6.8 | SID:"+(sid?sid.slice(0,12)+"...":"无")+" | openid:"+(oid?"有":"无")+" | VS:"+(vs.vs?"有":"无"));
 
   let lr=0, vr=0, ck=sid?ckW():"";
 
@@ -206,7 +218,7 @@ const saySigned=st=>{ $.log("ℹ️ 今日已签（本周第"+st.days+"天，+"+
 
     if(r.st&&r.st.signed){                           /* 已签 → 补票收工 */
       saySigned(r.st);
-      const w=await getP(SIGN+"?t="+Date.now(),ck,CENTER);
+      const w=await getP(SIGN,ck,CENTER);
       if(w)putVs(w.body);
       return $.done();
     }

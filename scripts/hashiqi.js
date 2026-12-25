@@ -3,6 +3,9 @@
  * ① CK有效 → 签到   ② CK失效 → openid免密   ③ openid失败 → 密码登录
  * VS 不做时间判废：有票直接POST → 被拒则GET换新票 → 换不到才刷新Session重登
  * 日志 hashiqi_log：未设/false=静默 | true=DEBUG | verbose=额外dump每个请求 sc·Location·Set-Cookie
+新 https://www.xiaohaios.com/aspx3/mobile/login.aspx?action=index
+旧 https://www.haxiaohaios2.com
+
  */
 const $ = init();
 
@@ -13,7 +16,7 @@ const _lg=($.getdata("hashiqi_log")||"false").toString();
 const debug=_lg==="true"||_lg==="verbose";
 const vb=_lg==="verbose";
 const OID_ONLY=false;                 /* true=openid失败就停 / false=回落密码登录 */
-const B="https://www.haxiaohaios2.com";
+const B="https://www.xiaohaios.com";
 const LOGIN =B+"/aspx3/mobile/login.aspx";
 const SIGN  =B+"/aspx3/mobile/qiandao.aspx";
 const CENTER=B+"/aspx3/mobile/usercenter.aspx?action=index";

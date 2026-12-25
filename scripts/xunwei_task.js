@@ -1,15 +1,17 @@
 /**
- * 👍 迅维网点赞任务（v9.27.5 - QX 原生超时 + 去掉达标后的空等）
+ * 👍 迅维网点赞任务（v9.27.7 - 读分容错 + score_change_str 兜底显示）
  * BoxJs: xunwei_task
  * Cookie: xunwei_cookie（只读不写）
  *
- * v9.27.5: ① fetchWrap 把 timeout 透传给 $task.fetch，QX/Surge 底层真断连
- *          （原来只靠 setTimeout，QX 下计时器到了请求还在跑，后台一冻就挂十几分钟）
- *          ② 间隔改为"下一个之前才等"，达标/最后一个不再空等 4~6 秒，每次省约 10 秒
- *          - 主流程、计数、坏帖处理、取消、领奖判定全部与 v9.27.4 一致
+ * v9.27.7: 下载分读取容错（extcredits1 位置未变，仍是 data.extra.extcredits1）
+ *          - readDownloadScore 加防缓存时间戳 + 备用字段 gold_num + 失败重试 1 次
+ *          - extra 整块缺失时打印 data/extra 键名，便于定位
+ *          - claimReward 读分失败时用接口 score_change_str 兜底，不再显示 "4280→?"
+ * v9.27.6: 适配新任务接口 data.groups.days
+ * v9.27.5: QX 原生超时 + 去掉达标后的空等
  * v9.27.4: 间隔 4~6 秒 + 单请求 10 秒超时不中断 + 重试 1 次
  * v9.27.3: 后台冻结免疫 + 活跃耗时统计
- * v9.27.2: 取消阶段不再被全局超时掐断（取消专用看门狗 + 逐个落盘）
+ * v9.27.2: 取消阶段不再被全局超时掐断
  * v9.27.1: 取消阶段不再被 cancelLog 过滤
  * v9.27:   tryLike 内部自增计数，达标即停
  * v9.26:   坏帖从 cancel_log 中删除
@@ -22,8 +24,8 @@ const $ = init();
 const KEY_COOKIE     = "xunwei_cookie";
 const KEY_LIKED      = "xunwei_liked_tids";
 const KEY_LASTDATE   = "xunwei_task_lastdate";
-const KEY_TASK_ID    = "xunwei_task_id";          // 仅日志/排查用，不参与判定
-const KEY_CANCEL_LOG = "xunwei_task_cancel_log";  // 撤销后的点赞源（补帖池）
+const KEY_TASK_ID    = "xunwei_task_id";
+const KEY_CANCEL_LOG = "xunwei_task_cancel_log";
 const KEY_THEME      = "xunwei_themecolor";
 const KEY_LOG        = "xunwei_task_log";
 const KEY_LIKE_MAX   = "xunwei_like_max";
@@ -43,21 +45,19 @@ const CAT_ID  = 76;
 const API     = "https://appapi.chinafix.com";
 const UA      = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MAGAPPX|6.1.5-6.1.5-42|iOS 17.3.1 iPhone 14 Pro|xunwei";
 
-const REQ_TIMEOUT  = 15000;   // 任务页/领奖/首页列表等
-// 单个点赞/取消超时 10 秒，超时只跳过该帖，不中断整批
+const REQ_TIMEOUT  = 15000;
 const PER_ACTION_TIMEOUT = 10000;
-// 点赞/取消间隔 4~6 秒随机
 const GAP_MIN = 4000;
 const GAP_MAX = 6000;
-const ACTION_RETRY = 1;       // 超时/网络失败重试 1 次
+const ACTION_RETRY = 1;
 
-// 看门狗按真实工作量算：每个动作按 6s 间隔 + 10s 超时预留
-const PER_ACTION_BUDGET = GAP_MAX + PER_ACTION_TIMEOUT;   // 16s
+const PER_ACTION_BUDGET = GAP_MAX + PER_ACTION_TIMEOUT;
 const GUARD_TIME  = Math.max(90000, targetCount * PER_ACTION_BUDGET + 30000);
 const DAYSLIST_RE = /dayslist\s*=\s*(\[[\s\S]*?\])\s*[;\n]/;
+const TASK_URL = API + "/mag/user/v1/user/task?summary=1&initial=1";
 
 let THEME_COLOR = $.getdata(KEY_THEME) || "38AEF5";
-let __freshTaskId = null;   // "" = dayslist里真没applaud(已领完)；null = 没取到
+let __freshTaskId = null;
 
 let finalMsg = null;
 function setMsg(title, sub, body) {
@@ -69,7 +69,6 @@ let __done = false;
 let __abort = false;
 let __guard = null;
 
-// 活跃耗时统计
 let __activeMs = 0;
 let __segStart = 0;
 
@@ -89,7 +88,6 @@ function safeDone() {
   $.done();
 }
 
-// 墙钟跳变监测：后台被冻结恢复后立即收尾
 function startGuard() {
   markActiveStart();
   __guard = setInterval(() => {
@@ -103,7 +101,6 @@ function startGuard() {
 }
 const __startWall = Date.now();
 
-// 取消阶段专用看门狗，按待取消数量给足时间
 function cancelGuard(cnt) {
   const ms = Math.max(90000, cnt * PER_ACTION_BUDGET + 30000);
   if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
@@ -115,7 +112,7 @@ function cancelGuard(cnt) {
   return ms;
 }
 
-// ========== 日志（分级） ==========
+// ========== 日志 ==========
 function info(msg) { $.log(msg); }
 function log(msg)  { if (debug) $.log(msg); }
 function dlog(msg) { if (debug) $.log("❚ [DEBUG] " + msg); }
@@ -141,7 +138,6 @@ function sleep(ms) {
 
 const pad2 = n => String(n).padStart(2, "0");
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
-// 4~6 秒随机间隔
 const randGap = () => Math.floor(Math.random() * (GAP_MAX - GAP_MIN + 1)) + GAP_MIN;
 
 function fmtTime(ms) {
@@ -162,28 +158,78 @@ function updateThemeColor(text) {
 
 function parseJson(text) { try { return JSON.parse(text); } catch (e) { return null; } }
 
+// ========== 任务ID解析（v9.27.6 三层定位） ==========
 function extractMissionId(html) {
+  const raw = String(html || "");
   try {
-    const m = String(html).match(DAYSLIST_RE);
+    const j = parseJson(raw);
+    if (j && j.data && j.data.groups) {
+      const g = j.data.groups;
+      const pools = [g.days || [], g.customerlist || [], g.newUsers || [], g.cloud_ad_task || []];
+      for (const arr of pools) {
+        if (!Array.isArray(arr) || !arr.length) continue;
+        const id = pickIdFromDayslist(arr);
+        if (id) { dlog("[新位置] data.groups 命中:" + id); return id; }
+      }
+      const deep = deepFindApplaud(g);
+      if (deep) { dlog("[新位置] groups 深度遍历命中:" + deep); return deep; }
+    }
+
+    const m = raw.match(DAYSLIST_RE);
     if (m) {
       const list = JSON.parse(m[1].replace(/，/g, ","));
-      const pend = list.find(x => x && x.action === "applaud" && x.is_complete != 1 && x.complete != 1);
-      const any  = list.find(x => x && x.action === "applaud");
-      const item = pend || any;
-      if (item && item.user_mission_id) {
-        dlog("任务条目:" + JSON.stringify(item).slice(0, 160));
-        return item.user_mission_id;
-      }
-      dlog("dayslist 中已无 action=applaud 条目（今日奖励应已领取）");
-      return null;
+      const id = pickIdFromDayslist(list);
+      if (id) { dlog("[旧位置] dayslist(HTML) 命中:" + id); return id; }
+      dlog("[旧位置] dayslist(HTML) 中已无 action=applaud 条目");
     }
-    const m2 = String(html).match(/"action"\s*:\s*"applaud"[^}]*"user_mission_id"\s*:\s*(\d+)/);
-    if (m2) return parseInt(m2[1]);
+
+    const m2 = raw.match(/"action"\s*:\s*"applaud"[^}]*?"user_mission_id"\s*:\s*(\d+)/);
+    if (m2) { dlog("[兜底] 正则命中:" + m2[1]); return parseInt(m2[1]); }
+    const m3 = raw.match(/user_mission_id"\s*:\s*(\d+)[^}]*?"action"\s*:\s*"applaud"/);
+    if (m3) { dlog("[兜底] 反序正则命中:" + m3[1]); return parseInt(m3[1]); }
+
+    dlog("所有位置均未找到 action=applaud 的 user_mission_id（今日奖励应已领取）");
     return null;
   } catch (e) {
-    dlog("解析 dayslist 失败:" + e.message);
+    dlog("解析任务ID失败:" + e.message);
     return null;
   }
+}
+
+function pickIdFromDayslist(list) {
+  if (!Array.isArray(list)) return null;
+  const isDone = x => {
+    if (!x) return true;
+    if (x.is_complete == 1 || x.complete == 1) return true;
+    const bc = String(x.btn_class || "");
+    const bt = String(x.btn_text || "");
+    if (bc === "taskcomplete") return true;
+    if (bc === "getreward" || bc === "taskdoing") return false;
+    if (/已领取|已完成/.test(bt)) return true;
+    return false;
+  };
+  const pend = list.find(x => x && x.action === "applaud" && !isDone(x));
+  const any  = list.find(x => x && x.action === "applaud");
+  const item = pend || any;
+  return (item && item.user_mission_id) ? item.user_mission_id : null;
+}
+
+function deepFindApplaud(node, depth) {
+  if (depth === undefined) depth = 0;
+  if (depth > 8 || !node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const el of node) {
+      const r = deepFindApplaud(el, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+  if (node.action === "applaud" && node.user_mission_id) return node.user_mission_id;
+  for (const k in node) {
+    const r = deepFindApplaud(node[k], depth + 1);
+    if (r) return r;
+  }
+  return null;
 }
 
 function loadLiked() {
@@ -212,7 +258,7 @@ function isDeadTid(msg) {
 // ========== 请求封装 ==========
 function fetchWrap(opt) {
   return new Promise((resolve) => {
-    const timeout = opt.timeout || REQ_TIMEOUT;   // 点赞/取消 10s，其余 15s
+    const timeout = opt.timeout || REQ_TIMEOUT;
     const headers = Object.assign({
       "Host": "appapi.chinafix.com",
       "Origin": API,
@@ -229,24 +275,23 @@ function fetchWrap(opt) {
     if (verbose && opt.body) vlog("→ Body:" + String(opt.body).slice(0, 200));
 
     let settled = false;
-    // 兜底计时器（Surge 下主用；QX 下另有原生 timeout，这里只防回调丢失）
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       dlog("⚠️ 请求超时(" + timeout + "ms):" + opt.url);
       resolve({ timeout: true, resp: { headers: {} }, data: "", json: null });
-    }, timeout + 1000);   // 比原生晚 1s，让 QX 自己的超时先触发
+    }, timeout + 1000);
 
     const done = (err, resp, data) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) {
-        const to = r => (r && (r.status === undefined || r.status === 0) && /timed?\s*out|timeout/i.test(String(err && (err.message || err)) || ""));
+        const to = () => /timed?\s*out|timeout/i.test(String(err && (err.message || err)) || "");
         dlog("← 请求失败:" + err);
         resolve({
-          timeout: to(err),
-          error: to(err) ? null : err,
+          timeout: to(),
+          error: to() ? null : err,
           resp: { headers: (resp && resp.headers) || {} },
           data: "", json: null
         });
@@ -259,7 +304,6 @@ function fetchWrap(opt) {
       resolve({ timeout: false, resp, data: text, json: parseJson(text) });
     };
 
-    // ★ v9.27.5: 把 timeout 透传给底层，$task.fetch / $httpClient 自己断连
     if (opt.method.toLowerCase() === "post") $.post({ url: opt.url, headers, body: opt.body, timeout }, done);
     else $.get({ url: opt.url, headers, body: opt.body, timeout }, done);
   });
@@ -268,9 +312,9 @@ function fetchWrap(opt) {
 // ========== 登录态校验 ==========
 async function checkLogin() {
   const r = await fetchWrap({
-    url: API + "/mag/user/v1/user/task?needlogin=1&themecolor=" + THEME_COLOR,
+    url: TASK_URL + "&_=" + Date.now(),
     method: "GET",
-    referer: API + "/mag/user/v1/user/task?needlogin=1&themecolor=" + THEME_COLOR
+    referer: TASK_URL + "&themecolor=" + THEME_COLOR
   });
   saveCookie(cookie, r.resp.headers);
 
@@ -280,10 +324,11 @@ async function checkLogin() {
     return { ok: false };
   }
 
+  const j = r.json;
+  if (j && j.success === true && j.data && j.data.groups) return { ok: true };
   const hasPage = /<!DOCTYPE html>/i.test(r.data) || r.data.includes("dayslist") || r.data.includes("customerlist");
   if (hasPage) return { ok: true };
 
-  const j = r.json;
   if (j && j.success === false && (j.code === 1001 || /登录/.test(String(j.msg || "")))) {
     info("❌ Cookie 对 appapi 未登录：" + (j.msg || "请先登录"));
     setMsg("👍 迅维点赞", "❌ Cookie未登录", "请重抓 appapi Cookie");
@@ -299,16 +344,18 @@ async function checkLogin() {
 async function refreshTaskId() {
   for (let i = 0; i < 3; i++) {
     const r = await fetchWrap({
-      url: API + "/mag/user/v1/user/task?needlogin=1&themecolor=" + THEME_COLOR,
+      url: TASK_URL + "&_=" + Date.now(),
       method: "GET",
-      referer: API + "/mag/user/v1/user/task?needlogin=1&themecolor=" + THEME_COLOR
+      referer: TASK_URL + "&themecolor=" + THEME_COLOR
     });
     saveCookie(cookie, r.resp.headers);
 
     if (r.timeout || r.error || !r.data) { dlog("抓task_id #" + (i + 1) + ": 网络失败"); await sleep(1500); continue; }
 
-    if (!DAYSLIST_RE.test(r.data) && !/"action"\s*:\s*"applaud"/.test(r.data)) {
-      dlog("抓task_id #" + (i + 1) + ": 页面无dayslist，重试（不判已领完）");
+    const j = r.json;
+    const hasNew = j && j.data && j.data.groups;
+    if (!DAYSLIST_RE.test(r.data) && !/"action"\s*:\s*"applaud"/.test(r.data) && !/"user_mission_id"/.test(r.data) && !hasNew) {
+      dlog("抓task_id #" + (i + 1) + ": 页面无任务数据，重试（不判已领完）");
       await sleep(1500);
       continue;
     }
@@ -316,7 +363,7 @@ async function refreshTaskId() {
     const mid = extractMissionId(r.data);
     if (!mid) {
       __freshTaskId = "";
-      dlog("dayslist 无 applaud 条目（今日奖励已领，ID已被回收）");
+      dlog("无 applaud 条目（今日奖励已领，ID已被回收）");
       return null;
     }
 
@@ -329,18 +376,34 @@ async function refreshTaskId() {
   return null;
 }
 
+// ★ v9.27.7: 读分容错——主路径 data.extra.extcredits1 未变，加备用字段+防缓存+重试
 async function readDownloadScore() {
-  const r = await fetchWrap({
-    url: API + "/mag/user/v1/User/getUserInfo",
-    method: "GET",
-    referer: API + "/mag/user/v1/user/task?needlogin=1&themecolor=" + THEME_COLOR
-  });
-  if (r.timeout || r.error) { dlog("读下载分失败:" + (r.timeout ? "超时" : r.error)); return null; }
-  const e = r.json && r.json.data && r.json.data.extra ? r.json.data.extra : null;
-  if (!e) { dlog("getUserInfo 无 extra，前200:" + String(r.data || "").slice(0, 200)); return null; }
-  const d = parseInt(e.extcredits1);
-  dlog("下载分(extcredits1):" + d);
-  return isNaN(d) ? null : d;
+  const tryRead = async () => {
+    const r = await fetchWrap({
+      url: API + "/mag/user/v1/User/getUserInfo?" + Date.now(),
+      method: "GET",
+      referer: TASK_URL + "&themecolor=" + THEME_COLOR
+    });
+    if (r.timeout || r.error) return null;
+    const d = r.json && r.json.data ? r.json.data : null;
+    if (!d) { dlog("getUserInfo 无 data 节点"); return null; }
+
+    const ex = d.extra || {};
+    const cands = [ex.extcredits1, ex.gold_num, d.extcredits1, d.gold_num];
+    const v = cands.find(x => x !== undefined && x !== null && x !== "" && !isNaN(parseInt(x)));
+    if (v === undefined) {
+      dlog("未取到 extcredits1 | data键:" + Object.keys(d).join(",") +
+           (d.extra ? " | extra键:" + Object.keys(ex).join(",") : " | extra整块缺失"));
+      return null;
+    }
+    const n = parseInt(v);
+    dlog("下载分(extcredits1):" + n);
+    return n;
+  };
+
+  let v = await tryRead();
+  if (v === null) { await sleep(1500); v = await tryRead(); dlog("读分重试:" + v); }
+  return v;
 }
 
 async function fetchNewTids() {
@@ -375,12 +438,11 @@ async function fetchNewTids() {
   return uniq;
 }
 
-// 单次点赞（10 秒超时）
 async function doLikeOnce(tid) {
   const r = await fetchWrap({
     url: API + "/mag/circle/v1/Forum/contentAddApplaud",
     method: "POST", body: "content_id=" + encodeURIComponent(tid),
-    timeout: PER_ACTION_TIMEOUT,                 // 10 秒
+    timeout: PER_ACTION_TIMEOUT,
     tag: "点赞 " + tid,
     referer: API + "/mag/circle/v1/forum/threadViewPage?tid=" + encodeURIComponent(tid) + "&circle_id=&mag_hide_progress=1&themecolor=" + THEME_COLOR
   });
@@ -395,12 +457,11 @@ async function doLikeOnce(tid) {
   return { ok, dead: isDeadTid(msg), code: r.json.code, msg };
 }
 
-// 单次取消（10 秒超时）
 async function doCancelOnce(tid) {
   const r = await fetchWrap({
     url: API + "/mag/circle/v1/Forum/contentCancelApplaud",
     method: "POST", body: "content_id=" + encodeURIComponent(tid),
-    timeout: PER_ACTION_TIMEOUT,                 // 10 秒
+    timeout: PER_ACTION_TIMEOUT,
     tag: "取消 " + tid,
     referer: API + "/mag/circle/v1/forum/threadViewPage?tid=" + encodeURIComponent(tid) + "&circle_id=&mag_hide_progress=1&themecolor=" + THEME_COLOR
   });
@@ -414,18 +475,16 @@ async function doCancelOnce(tid) {
   return { ok: r.json.success === true, dead: isDeadTid(msg), msg };
 }
 
-// 带重试的点赞
 async function doLike(tid) {
   for (let i = 0; i <= ACTION_RETRY; i++) {
     const r = await doLikeOnce(tid);
-    if (r.ok) return r;                      // 成功
-    if (!r.netFail) return r;                // 明确失败（坏帖/业务失败）不重试
+    if (r.ok) return r;
+    if (!r.netFail) return r;
     if (i < ACTION_RETRY) { dlog("点赞重试 " + tid + " 第" + (i + 1) + "次"); await sleep(1500); }
   }
   return { ok: false, netFail: true, msg: "超时/失败" };
 }
 
-// 带重试的取消
 async function doCancel(tid) {
   for (let i = 0; i <= ACTION_RETRY; i++) {
     const r = await doCancelOnce(tid);
@@ -467,9 +526,19 @@ async function claimReward(taskId, freshId) {
     const dAfter = await readDownloadScore();
     dlog("领奖后下载分:" + dAfter);
 
+    // ★ v9.27.7: 读分缺失时用接口 score_change_str 兜底（如"下载分+5"）
+    if ((dAfter === null || dAfter === undefined) && j && j.data && j.data.score_change_str) {
+      const mm = String(j.data.score_change_str).match(/(\d+)/);
+      if (mm) {
+        const g = parseInt(mm[1]);
+        dlog("读分缺失，改用接口 score_change_str:" + j.data.score_change_str + " → +" + g);
+        return { ok: true, real: true, sb: dBefore, sa: (dBefore !== null && dBefore !== undefined ? dBefore + g : null), gained: g, msg: lastMsg };
+      }
+    }
+
     const usedFresh = !freshId || String(freshId) === String(taskId);
 
-    if (dBefore !== null && dAfter !== null) {
+    if (dBefore !== null && dBefore !== undefined && dAfter !== null && dAfter !== undefined) {
       const gained = dAfter - dBefore;
       if (gained > 0) return { ok: true, real: true, sb: dBefore, sa: dAfter, gained, msg: lastMsg };
 
@@ -504,7 +573,6 @@ function notifyOf(c, taskId) {
   return { sub: (c.ok ? "🎉 " : "⚠️ ") + sc, body: (c.msg || "未发放") + " | id=" + taskId };
 }
 
-// 点赞。成功计数由 counter() 内部自增；坏帖 → 若 cancelLog 里有相同 tid 则删除
 async function tryLike(tid, liked, cancelLog, counter, target, tag) {
   const r = await doLike(tid);
 
@@ -539,7 +607,6 @@ async function tryLike(tid, liked, cancelLog, counter, target, tag) {
   return { ok: false, dead: false, netFail: false };
 }
 
-// 取消：liked 里全部取消；进入时解除全局看门狗，改用取消专用计时
 async function cancelAll() {
   if (__guard) { clearInterval(__guard); clearTimeout(__guard); __guard = null; }
 
@@ -555,7 +622,6 @@ async function cancelAll() {
   let success = 0, failed = 0;
   for (let i = 0; i < pending.length; i++) {
     if (__abort) break;
-    // ★ v9.27.5: 只在"还有下一个"时才等，最后一个不再空等
     if (i > 0) await sleep(randGap());
     const tid = pending[i];
     const r = await doCancel(tid);
@@ -603,13 +669,12 @@ async function cancelAll() {
     const login = await checkLogin();
     if (!login.ok) return safeDone();
 
-    // ===== 只领奖模式（点赞数=0）=====
     if (noLikeMode) {
       info("🧪 点赞数量为0：跳过点赞和取消，直接测试领奖流程");
       const taskId = await refreshTaskId();
 
       if (!taskId && __freshTaskId === "") {
-        info("ℹ️ 今日已领完（dayslist 已无 applaud 条目，奖励已领取）");
+        info("ℹ️ 今日已领完（无 applaud 条目，奖励已领取）");
         setMsg("👍 迅维点赞", "ℹ️ 今日已领完", "奖励已领取，任务ID已回收");
       } else if (!taskId) {
         info("⚠️ 刷新task_id失败（未取到任务页），已跳过领奖");
@@ -624,12 +689,11 @@ async function cancelAll() {
       return safeDone();
     }
 
-    // ===== 正常流程：先点赞 =====
     const firstId = await refreshTaskId();
     if (firstId) {
       log("🔖 启动task_id:" + firstId + "（任务页仍可领，点赞后再刷一次）");
     } else if (__freshTaskId === "") {
-      info("ℹ️ 启动探测：dayslist 已无可领任务，仍继续点赞");
+      info("ℹ️ 启动探测：无 applaud 条目（今日已领或ID已回收），仍继续点赞");
     } else {
       info("⚠️ 启动探测未取到任务页，仍继续点赞（领奖前会再刷一次）");
     }
@@ -644,7 +708,6 @@ async function cancelAll() {
     const pendingLike = newTids.filter(tid => !liked.includes(tid) && !cancelLog.includes(tid));
     log("🆕 首页新帖可用: " + pendingLike.length + " 个");
 
-    // 阶段1：首页新帖 —— 间隔挪到"下一个之前"，达标即不再空等
     for (let i = 0; i < pendingLike.length; i++) {
       if (__abort || st.n >= targetCount) break;
       if (i > 0) await sleep(randGap());
@@ -652,7 +715,6 @@ async function cancelAll() {
       if (!r.ok) failCnt++;
     }
 
-    // 阶段2：从 cancel_log 倒序补齐（只在没达标时跑）
     if (!__abort && st.n < targetCount) {
       const backup = [...cancelLog].reverse().filter(tid => !liked.includes(tid));
       log("🧩 首页新帖不足，从 cancel_log 倒序补齐，可用旧帖 " + backup.length + " 个");
@@ -671,7 +733,7 @@ async function cancelAll() {
       const taskId = await refreshTaskId();
 
       if (!taskId && __freshTaskId === "") {
-        info("ℹ️ 今日已领完（dayslist 已无 applaud 条目，奖励已领取）");
+        info("ℹ️ 今日已领完（无 applaud 条目，奖励已领取）");
         setMsg("👍 迅维点赞", "ℹ️ 今日已领完", "奖励已领取，任务ID已回收");
       } else if (!taskId) {
         info("⚠️ 领奖前刷新task_id失败，跳过领奖（未使用缓存，避免误领旧任务）");
@@ -707,7 +769,6 @@ function init() {
     setdata: (k, v) => isSurge() ? $persistentStore.write(v, k) : $prefs.setValueForKey(v, k),
     msg: (t, s, b) => isSurge() ? $notification.post(t, s, b) : $notify(t, s, b),
     log: m => console.log(m),
-    // ★ v9.27.5: timeout 透传给底层，QX 用 $task.fetch 的原生超时真断连
     get: (o, cb) => isSurge()
       ? $httpClient.get(o, cb)
       : $task.fetch(Object.assign({ method: "GET" }, o)).then(r => cb(null, r, r.body), cb),

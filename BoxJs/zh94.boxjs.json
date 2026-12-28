@@ -101,6 +101,58 @@
         "https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/xunwei.png",
         "https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png"
       ]
+    },
+    {
+      "id": "qqmusic",
+      "name": "QQ音乐 超会兑换",
+      "keys": [
+        "qqmusic_cookie",
+        "qqmusic_state"
+      ],
+      "settings": [
+        {
+          "id": "qqmusic_priority",
+          "name": "档位优先级",
+          "val": "7,6,5,3,2,1",
+          "type": "string",
+          "desc": "逗号分隔taskID，从前往后试。7=7天超会 6=3天超会 5=1天超会 3=7天豪华 2=3天豪华 1=1天豪华"
+        },
+        {
+          "id": "qqmusic_dryrun",
+          "name": "试运行",
+          "val": "true",
+          "type": "string",
+          "desc": "true=只查询不下单（测试用）, false=正式兑换"
+        },
+        {
+          "id": "qqmusic_notify_ok",
+          "name": "成功通知",
+          "val": "true",
+          "type": "string",
+          "desc": "true=兑换成功发通知"
+        },
+        {
+          "id": "qqmusic_stop",
+          "name": "成功后停止",
+          "val": "false",
+          "type": "string",
+          "desc": "true=成功一次后停（需清qqmusic_state重置）, false=每次全档位跑"
+        },
+        {
+          "id": "qqmusic_log",
+          "name": "调试日志",
+          "val": "false",
+          "type": "string",
+          "desc": "verbose=全量日志含sign与原始返回, true=诊断, false=仅关键"
+        }
+      ],
+      "author": "@onezh94",
+      "repo": "https://github.com/onezh94/QX/blob/main/scripts/QQMusic.js",
+      "script": "https://raw.githubusercontent.com/onezh94/QX/main/scripts/QQMusic.js",
+      "icons": [
+        "https://cdn.jsdelivr.net/gh/onezh94/QX@main/picture/QQMusic.png",
+        "https://raw.githubusercontent.com/onezh94/QX/main/picture/QQMusic.png"
+      ]
     }
   ]
 }

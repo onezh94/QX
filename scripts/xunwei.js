@@ -148,10 +148,12 @@ function fetchWrap(opt) {
     const text = cdataMatch ? cdataMatch[1].trim() : signRes.data.trim();
     dlog("签到返回:", text.slice(0, 150));
 
-    // Step 3: 判断结果
-    const already = /今日已签|已签到/.test(text) && !/签到成功/.test(text);
+     // Step 3: 判断结果
+    // 接口文案区分：本次签成功 → "已签到"；今天已签过 → "今日已签"
+    const already = /今日已签/.test(text);
+    const success = /^已签到$|签到成功|本次签到/.test(text);
 
-    if (!/签到成功|已签|连续签到|本次签到/.test(text)) {
+    if (!success && !already && !/连续签到/.test(text)) {
       if (/抱歉.*表单|formhash|无效/.test(text)) {
         $.log("❌ formhash 无效，CK 可能已过期");
         $.msg("🔧 迅维网签到", "❌ 签到失败", "formhash无效，请重新获取CK");
@@ -193,13 +195,17 @@ function fetchWrap(opt) {
     if (reward) lines.push("积分奖励 +" + reward);
     const body = lines.join("\n");
 
-    if (already) {
+        if (success) {
+      $.log("✅ 签到成功 | " + lines.join(" | "));
+      $.msg("🔧 迅维网签到", "✅ 签到成功", body);
+    } else if (already) {
       $.log("ℹ️ 今日已签 | " + lines.join(" | "));
       $.msg("🔧 迅维网签到", "ℹ️ 今日已签", body);
     } else {
-      $.log("✅ 签到成功 | " + lines.join(" | "));
-      $.msg("🔧 迅维网签到", "✅ 签到成功", body);
+      $.log("ℹ️ 签到完成 | " + lines.join(" | "));
+      $.msg("🔧 迅维网签到", "ℹ️ 签到完成", body);
     }
+
 
   } catch (e) {
     $.log("❌ 错误: " + (e && e.message ? e.message : String(e)));

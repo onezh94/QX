@@ -1,0 +1,18 @@
+{
+  "name": "onezh94 QX 任务集合",
+  "description": "自用版",
+  "task": [
+    {
+      "config": "0 8 * * * https://raw.githubusercontent.com/onezh94/QX/main/scripts/hashiqi.js, tag=哈士奇签到, img-url=https://raw.githubusercontent.com/onezh94/QX/main/picture/hashiqi.png, enabled=true"
+    },
+    {
+      "config": "0 9 * * * https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei.js, tag=讯维签到, img-url=https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png, enabled=true"
+    },
+    {
+      "config": "0 10 * * * https://raw.githubusercontent.com/onezh94/QX/main/scripts/xunwei_task.js, tag=讯维自动点赞, img-url=https://raw.githubusercontent.com/onezh94/QX/main/picture/xunwei.png, enabled=true"
+    },
+    {
+      "config": "0 11 * * * https://raw.githubusercontent.com/onezh94/QX/main/scripts/qqmusic.js, tag=QQ音乐签到, img-url=https://raw.githubusercontent.com/onezh94/QX/main/picture/QQMusic.png, enabled=true"
+    }
+  ]
+}
